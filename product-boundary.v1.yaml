@@ -3,7 +3,7 @@ status: provisional
 captured_at_utc: 2026-08-09 00:00:00+00:00
 inventory:
   source: git_ls_files
-  tracked_paths_sha256: 9278a254309821288aad31930c464b705e1d1c1895fc291774e8ffe2f9206f0b
+  tracked_paths_sha256: 1af9d547b77ab58a49039db587cb147007eff189015087ad42f63e6c94783f0c
   entries:
     .gitattributes:
       rule: migration-metadata
@@ -5231,7 +5231,37 @@ inventory:
       license: LicenseRef-PyBERT-Native-Core-Pending
       provenance: project_authored
       distribution: non-distributed
+    crates/sipi-pybert-direct/tests/fixtures/aedt_hfss_0_64ghz_dc.s4p:
+      rule: p1-pybert-direct-scaffold-quarantine
+      class: quarantine
+      license: LicenseRef-PyBERT-Native-Core-Pending
+      provenance: project_authored
+      distribution: non-distributed
+    crates/sipi-pybert-direct/tests/fixtures/aedt_hfss_1_64ghz_nodc.s4p:
+      rule: p1-pybert-direct-scaffold-quarantine
+      class: quarantine
+      license: LicenseRef-PyBERT-Native-Core-Pending
+      provenance: project_authored
+      distribution: non-distributed
+    crates/sipi-pybert-direct/tests/fixtures/aedt_hfss_1pt.s4p:
+      rule: p1-pybert-direct-scaffold-quarantine
+      class: quarantine
+      license: LicenseRef-PyBERT-Native-Core-Pending
+      provenance: project_authored
+      distribution: non-distributed
     crates/sipi-pybert-direct/tests/fixtures/example_rx.ami:
+      rule: p1-pybert-direct-scaffold-quarantine
+      class: quarantine
+      license: LicenseRef-PyBERT-Native-Core-Pending
+      provenance: project_authored
+      distribution: non-distributed
+    crates/sipi-pybert-direct/tests/fixtures/nonuniform_0_01_05_10.s4p:
+      rule: p1-pybert-direct-scaffold-quarantine
+      class: quarantine
+      license: LicenseRef-PyBERT-Native-Core-Pending
+      provenance: project_authored
+      distribution: non-distributed
+    crates/sipi-pybert-direct/tests/fixtures/uniform_0_01_02_03.s4p:
       rule: p1-pybert-direct-scaffold-quarantine
       class: quarantine
       license: LicenseRef-PyBERT-Native-Core-Pending
@@ -33053,6 +33083,12 @@ inventory:
       license: LicenseRef-See-License-Manifest
       provenance: project_authored
       distribution: evidence
+    tools/test_verify_tracked_release_binary_routes.py:
+      rule: migration-tools
+      class: migration_only
+      license: LicenseRef-See-License-Manifest
+      provenance: project_authored
+      distribution: evidence
     tools/test_verify_tran_provenance_preflight.py:
       rule: migration-tools
       class: migration_only
@@ -37338,6 +37374,12 @@ inventory:
       provenance: project_authored
       distribution: evidence
     tools/verify_session_health.py:
+      rule: migration-tools
+      class: migration_only
+      license: LicenseRef-See-License-Manifest
+      provenance: project_authored
+      distribution: evidence
+    tools/verify_tracked_release_binary_routes.py:
       rule: migration-tools
       class: migration_only
       license: LicenseRef-See-License-Manifest
