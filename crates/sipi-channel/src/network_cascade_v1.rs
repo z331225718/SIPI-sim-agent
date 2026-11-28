@@ -41,6 +41,12 @@ pub enum CascadeError {
     SingularTerminationDenominator { frequency_hz_bits: u64 },
     NonFiniteCalculation,
     NonUniformFrequencyGrid,
+    /// The grid starts above DC but its first sample does not sit on an FFT bin
+    /// of the requested step, so a DC bin cannot be synthesized without
+    /// silently shifting the frequency axis. A real HFSS 3D Layout export that
+    /// starts at, for example, 1 GHz with a 0.125 GHz step is DC aligned and is
+    /// accepted; an arbitrary first point is not.
+    FrequencyGridNotDcAligned,
     InvalidNyquistGrid,
     FftLengthOverflow,
     InverseImaginaryResidue,
@@ -48,7 +54,68 @@ pub enum CascadeError {
 
 impl fmt::Display for CascadeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "network cascade error: {self:?}")
+        match self {
+            Self::EmptyFrequencyGrid => write!(f, "network cascade error: empty frequency grid"),
+            Self::TooFewSamples => write!(
+                f,
+                "network cascade error: at least two distinct frequency points are required"
+            ),
+            Self::NonIncreasingFrequency => write!(
+                f,
+                "network cascade error: frequency points are not strictly increasing"
+            ),
+            Self::NonPositiveImpedance => {
+                write!(f, "network cascade error: reference impedance is not positive")
+            }
+            Self::InvalidPortIndex => {
+                write!(f, "network cascade error: port index outside the 4-port range")
+            }
+            Self::DuplicatePortIndex => {
+                write!(f, "network cascade error: port map repeats a port index")
+            }
+            Self::FrequencyGridMismatch {
+                expected_len,
+                actual_len,
+            } => write!(
+                f,
+                "network cascade error: frequency grid length mismatch ({expected_len} vs {actual_len})"
+            ),
+            Self::FrequencyValuesMismatch { index } => write!(
+                f,
+                "network cascade error: cascaded stages disagree on the frequency at index {index}"
+            ),
+            Self::SingularCascadeDenominator { frequency_hz_bits } => write!(
+                f,
+                "network cascade error: singular cascade denominator at frequency bits {frequency_hz_bits}"
+            ),
+            Self::SingularTerminationDenominator { frequency_hz_bits } => write!(
+                f,
+                "network cascade error: singular termination denominator at frequency bits {frequency_hz_bits}"
+            ),
+            Self::NonFiniteCalculation => {
+                write!(f, "network cascade error: non-finite intermediate value")
+            }
+            Self::NonUniformFrequencyGrid => write!(
+                f,
+                "network cascade error: the frequency grid is not uniform; resample it onto a uniform grid before the FD-to-TD step"
+            ),
+            Self::FrequencyGridNotDcAligned => write!(
+                f,
+                "network cascade error: the grid has no f=0 sample and its first point is not an integer multiple of the frequency step, so a DC bin cannot be synthesized on the same FFT lattice"
+            ),
+            Self::InvalidNyquistGrid => write!(
+                f,
+                "network cascade error: frequency step and sample interval do not yield an even FFT length"
+            ),
+            Self::FftLengthOverflow => write!(
+                f,
+                "network cascade error: requested discrete-kernel FFT length exceeds the bounded limit"
+            ),
+            Self::InverseImaginaryResidue => write!(
+                f,
+                "network cascade error: inverse transform left a non-negligible imaginary residue"
+            ),
+        }
     }
 }
 
@@ -592,6 +659,13 @@ pub struct KernelMetricsV1 {
     pub total_energy: f64,
     pub tail_energy_ratio: f64,
     pub precursor_energy_ratio: f64,
+    /// True when the caller's grid carried no f = 0 sample and the DC bin was
+    /// synthesized from the lowest measured frequency. Callers must surface
+    /// this; a synthesized DC bin is never silent.
+    pub dc_synthesized: bool,
+    /// Frequency of the measured point the synthesized DC bin was taken from,
+    /// or 0.0 when the grid already contained f = 0.
+    pub dc_source_frequency_hz: f64,
 }
 
 /// Perform one single final FD-to-TD transformation from the loaded voltage
@@ -599,6 +673,29 @@ pub struct KernelMetricsV1 {
 ///
 /// Origin t=0 is retained at index 0 without trimming, peak shifting,
 /// or window phase alignment.
+///
+/// # Grid contract
+///
+/// The grid must be uniform and lie on the FFT lattice `f_k = k * df` that the
+/// target sample interval implies, i.e. the first point may be any integer
+/// multiple of `df` but every point must be an exact multiple of it. A grid
+/// that violates either rule is rejected (`NonUniformFrequencyGrid` /
+/// `FrequencyGridNotDcAligned`) instead of being silently re-indexed.
+///
+/// # Missing DC
+///
+/// Real EDA exports commonly start above 0 Hz: AEDT HFSS 3D Layout sweeps
+/// 1–64 GHz by default, so a required f = 0 sample would reject every real
+/// scan. When the grid has no f = 0 point, this function synthesizes the DC
+/// bin from the **lowest measured frequency point**, taking its real part and
+/// discarding the imaginary part (a DC bin must be real for Hermitian
+/// symmetry). Rationale: the measured transfer of a passive interconnect is
+/// analytic and slowly varying near DC relative to the sweep start, so the
+/// nearest measured sample is the least-assumption estimate of the f → 0
+/// limit; it does not invent poles, a fit, or an extrapolation that the data
+/// cannot support, and it preserves the network's DC gain far better than
+/// zero-filling. The choice is reported through
+/// [`KernelMetricsV1::dc_synthesized`] so no caller can apply it silently.
 pub fn spectrum_to_discrete_kernel(
     frequencies: &[Hertz],
     transfer: &[Complex<f64>],
@@ -617,9 +714,25 @@ pub fn spectrum_to_discrete_kernel(
     if df <= 0.0 {
         return Err(CascadeError::NonUniformFrequencyGrid);
     }
-    if frequencies[0].get() != 0.0 {
-        return Err(CascadeError::NonUniformFrequencyGrid);
+    // Reject non-uniform grids instead of placing samples by array position.
+    for window in frequencies.windows(2) {
+        let step = window[1].get() - window[0].get();
+        if (step - df).abs() > 1e-9 * df.max(1.0) {
+            return Err(CascadeError::NonUniformFrequencyGrid);
+        }
     }
+
+    let has_dc = frequencies[0].get() == 0.0;
+    let first_bin = if has_dc {
+        0
+    } else {
+        let offset = frequencies[0].get() / df;
+        let rounded = offset.round();
+        if (offset - rounded).abs() > 1e-9 * rounded.max(1.0) {
+            return Err(CascadeError::FrequencyGridNotDcAligned);
+        }
+        rounded as usize
+    };
 
     // N_fft = 1 / (df * dt)
     let n_fft_float = 1.0 / (df * target_dt.get());
@@ -640,8 +753,15 @@ pub fn spectrum_to_discrete_kernel(
     // Prepare full two-sided spectrum
     let mut full_spectrum = vec![Complex::new(0.0, 0.0); n_fft];
 
+    if !has_dc {
+        // Documented DC synthesis: take the lowest measured point, keep its
+        // real part only. See the function-level contract for the rationale.
+        full_spectrum[0] = Complex::new(transfer[0].re, 0.0);
+    }
+
     for (k, (&freq, &h_val)) in frequencies.iter().zip(transfer).enumerate() {
-        if k >= one_sided_bins {
+        let bin = first_bin + k;
+        if bin >= one_sided_bins {
             break;
         }
         let f = freq.get();
@@ -657,13 +777,10 @@ pub fn spectrum_to_discrete_kernel(
 
         let mut val = h_val * window;
         // DC and Nyquist must be purely real for Hermitian symmetry
-        if k == 0 {
+        if bin == 0 || bin == n_fft / 2 {
             val.im = 0.0;
         }
-        if k == n_fft / 2 {
-            val.im = 0.0;
-        }
-        full_spectrum[k] = val;
+        full_spectrum[bin] = val;
     }
 
     // Hermitian conjugate for negative frequencies: X[N - k] = X[k]*
@@ -740,6 +857,8 @@ pub fn spectrum_to_discrete_kernel(
         total_energy,
         tail_energy_ratio: tail_ratio,
         precursor_energy_ratio: precursor_ratio,
+        dc_synthesized: !has_dc,
+        dc_source_frequency_hz: if has_dc { 0.0 } else { frequencies[0].get() },
     };
 
     Ok((kernel, metrics))

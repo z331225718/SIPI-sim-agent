@@ -110,31 +110,200 @@ fn default_load_impedance() -> f64 {
     50.0
 }
 
-fn parse_port_map(value: Option<&str>) -> PortMapV1 {
-    match value {
-        Some("adjacent") | Some("tx_plus_tx_minus_rx_plus_rx_minus") => {
-            PortMapV1::TxPlusTxMinusRxPlusRxMinus
-        }
-        _ => PortMapV1::TxPlusRxPlusTxMinusRxMinus,
+/// Canonical name for the default Touchstone 4-port column order.
+const PORT_MAP_STANDARD: &str = "tx_plus_rx_plus_tx_minus_rx_minus";
+/// Canonical name for the adjacent differential-pair column order.
+const PORT_MAP_ADJACENT: &str = "tx_plus_tx_minus_rx_plus_rx_minus";
+
+fn port_map_accepts() -> String {
+    format!(
+        "{PORT_MAP_STANDARD} (aliases: standard, default), \
+         {PORT_MAP_ADJACENT} (alias: adjacent), \
+         custom:P1,P2,P3,P4 with 1-based Touchstone port numbers (for example custom:1,3,2,4)"
+    )
+}
+
+fn port_map_name(port_map: PortMapV1) -> String {
+    match port_map {
+        PortMapV1::TxPlusRxPlusTxMinusRxMinus => PORT_MAP_STANDARD.to_owned(),
+        PortMapV1::TxPlusTxMinusRxPlusRxMinus => PORT_MAP_ADJACENT.to_owned(),
+        PortMapV1::Custom(indices) => format!(
+            "custom:{},{},{},{}",
+            indices[0] + 1,
+            indices[1] + 1,
+            indices[2] + 1,
+            indices[3] + 1
+        ),
     }
 }
 
-fn resolve_stage_network(
+/// Parse the requested port map without a silent fallback.
+///
+/// An unknown or misspelled value is an input error that lists the accepted
+/// values: falling back to the default map would silently swap TX/RX polarity
+/// and produce plausible-looking but wrong differential results.
+fn parse_port_map(value: Option<&str>) -> Result<PortMapV1, DirectRunError> {
+    let Some(value) = value else {
+        return Ok(PortMapV1::TxPlusRxPlusTxMinusRxMinus);
+    };
+    match value.trim() {
+        "standard" | "default" | PORT_MAP_STANDARD => Ok(PortMapV1::TxPlusRxPlusTxMinusRxMinus),
+        "adjacent" | PORT_MAP_ADJACENT => Ok(PortMapV1::TxPlusTxMinusRxPlusRxMinus),
+        custom if custom.starts_with("custom:") => {
+            let fields = custom["custom:".len()..].split(',').collect::<Vec<_>>();
+            let mut indices = [0_usize; 4];
+            if fields.len() != 4 {
+                return Err(invalid(format!(
+                    "portMap '{value}' must list four ports; accepted values: {}",
+                    port_map_accepts()
+                )));
+            }
+            for (slot, field) in indices.iter_mut().zip(&fields) {
+                let port = field.trim().parse::<usize>().map_err(|_| {
+                    invalid(format!(
+                        "portMap '{value}' is not four 1-based port numbers; accepted values: {}",
+                        port_map_accepts()
+                    ))
+                })?;
+                if !(1..=4).contains(&port) {
+                    return Err(invalid(format!(
+                        "portMap '{value}' uses port {port}; Touchstone ports are 1..=4"
+                    )));
+                }
+                *slot = port - 1;
+            }
+            let mut seen = [false; 4];
+            for &index in &indices {
+                if std::mem::replace(&mut seen[index], true) {
+                    return Err(invalid(format!(
+                        "portMap '{value}' repeats a port; each of 1..=4 must appear once"
+                    )));
+                }
+            }
+            Ok(PortMapV1::Custom(indices))
+        }
+        _ => Err(invalid(format!(
+            "unknown portMap '{value}'; accepted values: {}",
+            port_map_accepts()
+        ))),
+    }
+}
+
+fn read_stage_content(
     stage: &TouchstoneStageSpecV1,
     base_dir: &Path,
+) -> Result<String, DirectRunError> {
+    if let Some(text) = &stage.file_content {
+        Ok(text.clone())
+    } else if let Some(file_path) = &stage.file_path {
+        let full_path = if Path::new(file_path).is_absolute() {
+            PathBuf::from(file_path)
+        } else {
+            base_dir.join(file_path)
+        };
+        fs::read_to_string(&full_path).map_err(|e| {
+            invalid(format!(
+                "cannot read Touchstone file '{}': {e}",
+                full_path.display()
+            ))
+        })
+    } else {
+        Err(invalid(format!(
+            "stage '{}' requires either filePath or fileContent",
+            stage.name
+        )))
+    }
+}
+
+/// Parse a Touchstone stage at its own measured frequency points.
+fn load_touchstone_stage(
+    stage: &TouchstoneStageSpecV1,
+    base_dir: &Path,
+) -> Result<(TwoPortSpectrumV1, String), DirectRunError> {
+    let content = read_stage_content(stage, base_dir)?;
+    let port_map = parse_port_map(stage.port_map.as_deref())?;
+    let effective_map = port_map_name(port_map);
+
+    // Detect if 2-port or 4-port by file path extension or parsing
+    let is_s4p = stage
+        .file_path
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".s4p"));
+
+    let net = if is_s4p {
+        let (file_ref_z, freqs, s4p_samples) = parse_touchstone_4port(&content).map_err(|e| {
+            invalid(format!(
+                "stage '{}' ({}) is not a usable S4P frequency grid: {e:?}; a channel needs at \
+                 least two measured frequency points, so a single-point export cannot define a \
+                 grid",
+                stage.name,
+                stage.file_path.as_deref().unwrap_or("<inline content>")
+            ))
+        })?;
+        let mut two_port_samples = Vec::with_capacity(s4p_samples.len());
+        for s4p in s4p_samples {
+            let sdd = four_port_to_differential_two_port(s4p, port_map)
+                .map_err(|e| invalid(format!("port mapping failed: {e:?}")))?;
+            two_port_samples.push(sdd);
+        }
+        TwoPortSpectrumV1::try_new(&stage.name, file_ref_z, freqs, two_port_samples).map_err(
+            |e| {
+                invalid(format!(
+                    "stage '{}' cannot be used as a frequency grid: {e}",
+                    stage.name
+                ))
+            },
+        )?
+    } else {
+        // Default to 2-port
+        parse_touchstone_2port(&content, &stage.name).map_err(|e| {
+            invalid(format!(
+                "stage '{}' ({}) is not a usable S2P frequency grid: {e:?}; a channel needs at \
+                 least two measured frequency points",
+                stage.name,
+                stage.file_path.as_deref().unwrap_or("<inline content>")
+            ))
+        })?
+    };
+    Ok((net, effective_map))
+}
+
+/// Build an analytic (formula-defined) stage directly on the simulation grid.
+fn build_analytic_stage(
+    stage: &TouchstoneStageSpecV1,
+    ref_z: SipiOhms,
+    simulation_grid: &[SipiHertz],
+) -> Result<TwoPortSpectrumV1, DirectRunError> {
+    let network = build_analytic_network(stage, ref_z, simulation_grid)?;
+    // Analytic builders name the network after the formula; the caller names it
+    // after the stage, which is what the cascade-node artifacts key on.
+    if network.name() == stage.name {
+        return Ok(network);
+    }
+    TwoPortSpectrumV1::try_new(
+        &stage.name,
+        network.reference_impedance(),
+        network.frequencies().to_vec(),
+        network.samples().to_vec(),
+    )
+    .map_err(|e| invalid(format!("naming stage '{}' failed: {e}", stage.name)))
+}
+
+fn build_analytic_network(
+    stage: &TouchstoneStageSpecV1,
     ref_z: SipiOhms,
     simulation_grid: &[SipiHertz],
 ) -> Result<TwoPortSpectrumV1, DirectRunError> {
     let kind = stage.kind.as_deref().unwrap_or("touchstone_file");
-    let net = match kind {
+    match kind {
         "analytic_thru" => create_analytic_thru_network(simulation_grid, ref_z)
-            .map_err(|e| invalid(format!("thru generation failed: {e:?}")))?,
+            .map_err(|e| invalid(format!("thru generation failed: {e}"))),
         "analytic_delay" => {
-            let delay = stage.delay_seconds.ok_or_else(|| {
-                invalid("analytic_delay stage requires delaySeconds")
-            })?;
+            let delay = stage
+                .delay_seconds
+                .ok_or_else(|| invalid("analytic_delay stage requires delaySeconds"))?;
             create_analytic_delay_network(simulation_grid, ref_z, delay)
-                .map_err(|e| invalid(format!("delay generation failed: {e:?}")))?
+                .map_err(|e| invalid(format!("delay generation failed: {e}")))
         }
         "analytic_mismatched_line" => {
             let zc = stage.line_impedance_ohms.ok_or_else(|| {
@@ -143,71 +312,325 @@ fn resolve_stage_network(
             let v = stage.propagation_velocity_m_per_s.ok_or_else(|| {
                 invalid("analytic_mismatched_line stage requires propagationVelocityMPerS")
             })?;
-            let length = stage.length_m.ok_or_else(|| {
-                invalid("analytic_mismatched_line stage requires lengthM")
-            })?;
+            let length = stage
+                .length_m
+                .ok_or_else(|| invalid("analytic_mismatched_line stage requires lengthM"))?;
             create_analytic_mismatched_line_network(simulation_grid, ref_z, zc, v, length)
-                .map_err(|e| invalid(format!("mismatched line generation failed: {e:?}")))?
+                .map_err(|e| invalid(format!("mismatched line generation failed: {e}")))
         }
-        "touchstone_file" | "touchstone" => {
-            let content = if let Some(text) = &stage.file_content {
-                text.clone()
-            } else if let Some(file_path) = &stage.file_path {
-                let full_path = if Path::new(file_path).is_absolute() {
-                    PathBuf::from(file_path)
-                } else {
-                    base_dir.join(file_path)
-                };
-                fs::read_to_string(&full_path).map_err(|e| {
-                    invalid(format!(
-                        "cannot read Touchstone file '{}': {e}",
-                        full_path.display()
-                    ))
-                })?
-            } else {
-                return Err(invalid(format!(
-                    "stage '{}' requires either filePath or fileContent",
-                    stage.name
-                )));
-            };
+        unknown => Err(invalid(format!("unknown stage kind: {unknown}"))),
+    }
+}
 
-            // Detect if 2-port or 4-port by file path extension or parsing
-            let is_s4p = stage
-                .file_path
-                .as_deref()
-                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".s4p"));
+fn is_file_stage(stage: &TouchstoneStageSpecV1) -> bool {
+    matches!(
+        stage.kind.as_deref().unwrap_or("touchstone_file"),
+        "touchstone_file" | "touchstone"
+    )
+}
 
-            if is_s4p {
-                let (file_ref_z, freqs, s4p_samples) = parse_touchstone_4port(&content)
-                    .map_err(|e| invalid(format!("parsing S4P failed: {e:?}")))?;
-                let port_map = parse_port_map(stage.port_map.as_deref());
-                let mut two_port_samples = Vec::with_capacity(s4p_samples.len());
-                for s4p in s4p_samples {
-                    let sdd = four_port_to_differential_two_port(s4p, port_map)
-                        .map_err(|e| invalid(format!("port mapping failed: {e:?}")))?;
-                    two_port_samples.push(sdd);
-                }
-                TwoPortSpectrumV1::try_new(&stage.name, file_ref_z, freqs, two_port_samples)
-                    .map_err(|e| invalid(format!("creating TwoPortSpectrum failed: {e:?}")))?
-            } else {
-                // Default to 2-port
-                parse_touchstone_2port(&content, &stage.name)
-                    .map_err(|e| invalid(format!("parsing S2P failed: {e:?}")))?
-            }
+/// Complex linear interpolation of a measured stage onto the simulation grid.
+///
+/// Linear interpolation in frequency is exact at measured nodes and never
+/// extrapolates above the measured band. Below the measured band the lowest
+/// measured sample is held, using the same documented rule as DC synthesis
+/// (`spectrum_to_discrete_kernel`): a passive interconnect transfer is smooth
+/// near DC, so holding the nearest measured point is the least-assumption
+/// estimate and it is counted in the diagnostics instead of being silent.
+/// The residual is estimated against a Catmull-Rom cubic through the same
+/// measured points, which reports how much the resampling actually smooths.
+fn resample_stage_network(
+    net: &TwoPortSpectrumV1,
+    stage_name: &str,
+    simulation_grid: &[SipiHertz],
+) -> Result<(TwoPortSpectrumV1, Value), DirectRunError> {
+    let measured = net.frequencies();
+    let samples = net.samples();
+    let first_measured = measured[0].get();
+    let last_measured = measured[measured.len() - 1].get();
+    let grid_max = simulation_grid[simulation_grid.len() - 1].get();
+    let grid_step = if simulation_grid.len() > 1 {
+        simulation_grid[1].get() - simulation_grid[0].get()
+    } else {
+        0.0
+    };
+    let tolerance = 1e-9 * last_measured.max(1.0);
+    if grid_max > last_measured + tolerance {
+        return Err(invalid(format!(
+            "stage '{stage_name}' measures up to {last_measured} Hz but the simulation grid requests {grid_max} Hz; \
+             set frequencyMaxHz at or below the measured band instead of extrapolating beyond the data"
+        )));
+    }
+
+    let interpolate = |frequency: f64| -> (sipi_channel::TwoPortS, bool, bool) {
+        // (value, is_exact_measured_node, is_held_below_band)
+        if frequency <= first_measured {
+            return (
+                samples[0],
+                frequency.to_bits() == first_measured.to_bits(),
+                frequency > 0.0,
+            );
         }
-        unknown => return Err(invalid(format!("unknown stage kind: {unknown}"))),
+        let last_index = measured.len() - 1;
+        if frequency >= last_measured {
+            return (samples[last_index], true, false);
+        }
+        let upper = measured.partition_point(|point| point.get() <= frequency);
+        let lower = upper - 1;
+        if measured[lower].get().to_bits() == frequency.to_bits() {
+            return (samples[lower], true, false);
+        }
+        let f0 = measured[lower].get();
+        let f1 = measured[upper].get();
+        let t = (frequency - f0) / (f1 - f0);
+        let lerp = |a: sipi_types::Complex64, b: sipi_types::Complex64| {
+            sipi_types::Complex64::try_new(
+                a.real() + (b.real() - a.real()) * t,
+                a.imaginary() + (b.imaginary() - a.imaginary()) * t,
+            )
+            .expect("linear interpolation of finite measured values stays finite")
+        };
+        let value = sipi_channel::TwoPortS {
+            s11: lerp(samples[lower].s11, samples[upper].s11),
+            s12: lerp(samples[lower].s12, samples[upper].s12),
+            s21: lerp(samples[lower].s21, samples[upper].s21),
+            s22: lerp(samples[lower].s22, samples[upper].s22),
+        };
+        (value, false, false)
     };
 
-    if net.name() != stage.name {
-        TwoPortSpectrumV1::try_new(
-            &stage.name,
-            net.reference_impedance(),
-            net.frequencies().to_vec(),
-            net.samples().to_vec(),
-        )
-        .map_err(|e| invalid(format!("naming stage failed: {e:?}")))
+    // Catmull-Rom cubic over the measured nodes, only for the error estimate.
+    let cubic = |frequency: f64| -> Option<sipi_channel::TwoPortS> {
+        if measured.len() < 3 || frequency <= first_measured || frequency >= last_measured {
+            return None;
+        }
+        let upper = measured.partition_point(|point| point.get() <= frequency);
+        let lower = upper - 1;
+        let f0 = measured[lower].get();
+        let f1 = measured[upper].get();
+        let t = (frequency - f0) / (f1 - f0);
+        let p1 = samples[lower];
+        let p2 = samples[upper];
+        let p0 = if lower == 0 { p1 } else { samples[lower - 1] };
+        let p3 = if upper + 1 >= measured.len() {
+            p2
+        } else {
+            samples[upper + 1]
+        };
+        // Component-wise Catmull-Rom.
+        let component = |v0: f64, v1: f64, v2: f64, v3: f64| {
+            0.5 * ((2.0 * v1)
+                + (-v0 + v2) * t
+                + (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * t * t
+                + (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * t * t * t)
+        };
+        let pair = |a0: sipi_types::Complex64,
+                    a1: sipi_types::Complex64,
+                    a2: sipi_types::Complex64,
+                    a3: sipi_types::Complex64| {
+            sipi_types::Complex64::try_new(
+                component(a0.real(), a1.real(), a2.real(), a3.real()),
+                component(a0.imaginary(), a1.imaginary(), a2.imaginary(), a3.imaginary()),
+            )
+            .ok()
+        };
+        Some(sipi_channel::TwoPortS {
+            s11: pair(p0.s11, p1.s11, p2.s11, p3.s11)?,
+            s12: pair(p0.s12, p1.s12, p2.s12, p3.s12)?,
+            s21: pair(p0.s21, p1.s21, p2.s21, p3.s21)?,
+            s22: pair(p0.s22, p1.s22, p2.s22, p3.s22)?,
+        })
+    };
+
+    let mut resampled = Vec::with_capacity(simulation_grid.len());
+    let mut exact_points = 0_usize;
+    let mut interpolated_points = 0_usize;
+    let mut held_below_band_points = 0_usize;
+    let mut max_error = 0.0_f64;
+    let mut error_measured = false;
+    for &frequency in simulation_grid {
+        let f = frequency.get();
+        let (value, exact, held) = interpolate(f);
+        exact_points += usize::from(exact);
+        interpolated_points += usize::from(!exact && !held);
+        held_below_band_points += usize::from(held);
+        if let Some(reference) = cubic(f) {
+            let delta = (value.s21.real() - reference.s21.real())
+                .abs()
+                .max((value.s21.imaginary() - reference.s21.imaginary()).abs())
+                .max((value.s11.real() - reference.s11.real()).abs())
+                .max((value.s11.imaginary() - reference.s11.imaginary()).abs())
+                .max((value.s12.real() - reference.s12.real()).abs())
+                .max((value.s12.imaginary() - reference.s12.imaginary()).abs())
+                .max((value.s22.real() - reference.s22.real()).abs())
+                .max((value.s22.imaginary() - reference.s22.imaginary()).abs());
+            max_error = max_error.max(delta);
+            error_measured = true;
+        }
+        resampled.push(value);
+    }
+
+    let mut max_gap = 0.0_f64;
+    for window in measured.windows(2) {
+        max_gap = max_gap.max(window[1].get() - window[0].get());
+    }
+    let diagnostic = json!({
+        "method": "linear_complex_in_frequency",
+        "measured_points": measured.len(),
+        "measured_min_hz": first_measured,
+        "measured_max_hz": last_measured,
+        "simulation_points": simulation_grid.len(),
+        "exact_points": exact_points,
+        "interpolated_points": interpolated_points,
+        "held_below_band_points": held_below_band_points,
+        "held_below_band_rule": "lowest measured sample is held below the measured band",
+        "max_measured_gap_hz": max_gap,
+        "max_measured_gap_bins": if grid_step > 0.0 { Some(max_gap / grid_step) } else { None },
+        "max_abs_error_estimate": if error_measured { Some(max_error) } else { None },
+        "error_estimate_method": "max |linear - catmull_rom| over grid points",
+    });
+    let network = TwoPortSpectrumV1::try_new(
+        stage_name,
+        net.reference_impedance(),
+        simulation_grid.to_vec(),
+        resampled,
+    )
+    .map_err(|e| invalid(format!("resampling stage '{stage_name}' failed: {e}")))?;
+    Ok((network, diagnostic))
+}
+
+/// One stage of the assembled cascade plus its `meta.json` diagnostics.
+struct AssembledStageV1 {
+    network: TwoPortSpectrumV1,
+    diagnostic: Value,
+}
+
+/// Whether the assembled grid's DC bin rests on measured data.
+///
+/// The simulation grid always starts at 0 Hz so the FFT lattice is fixed, but
+/// a real HFSS export usually starts at 1 GHz. In that case the 0 Hz sample is
+/// the lowest measured point, which is a synthesis, not a measurement, and
+/// `meta.json` must say so.
+struct DcCoverageV1 {
+    measured: bool,
+    source_frequency_hz: f64,
+}
+
+/// Build every stage on one common frequency grid.
+///
+/// File stages are resampled explicitly onto the grid (never placed by array
+/// index), and the grid is truncated to the narrowest measured band so no
+/// stage is extrapolated beyond its data.
+fn assemble_stages(
+    specs: &[TouchstoneStageSpecV1],
+    base_dir: &Path,
+    ref_z: SipiOhms,
+    df: f64,
+    requested_last_bin: usize,
+) -> Result<(Vec<SipiHertz>, Vec<AssembledStageV1>, DcCoverageV1), DirectRunError> {
+    let mut loaded: Vec<Option<(TwoPortSpectrumV1, String)>> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        loaded.push(if is_file_stage(spec) {
+            Some(load_touchstone_stage(spec, base_dir)?)
+        } else {
+            None
+        });
+    }
+
+    // Truncate the requested band to the narrowest measured file band.
+    let mut effective_max_hz = requested_last_bin as f64 * df;
+    let mut measured_min_hz: Option<f64> = None;
+    for entry in loaded.iter().flatten() {
+        let net = &entry.0;
+        effective_max_hz =
+            effective_max_hz.min(net.frequencies()[net.frequencies().len() - 1].get());
+        let first = net.frequencies()[0].get();
+        measured_min_hz = Some(measured_min_hz.map_or(first, |current: f64| current.max(first)));
+    }
+    // A grid point below every measured file band has no measured DC: the
+    // lowest measured sample is held there, which is a synthesis and must be
+    // reported as such.
+    let dc_coverage = match measured_min_hz {
+        Some(first) if first > 0.0 => DcCoverageV1 {
+            measured: false,
+            source_frequency_hz: first,
+        },
+        _ => DcCoverageV1 {
+            measured: true,
+            source_frequency_hz: 0.0,
+        },
+    };
+    let mut last_bin = if df > 0.0 {
+        (effective_max_hz / df + 1e-9).floor() as usize
     } else {
-        Ok(net)
+        requested_last_bin
+    };
+    last_bin = last_bin.min(requested_last_bin);
+    if last_bin == 0 {
+        return Err(invalid(
+            "the measured Touchstone band is narrower than one frequency step; lower frequencyStepHz or supply a wider sweep",
+        ));
+    }
+    let simulation_grid = (0..=last_bin)
+        .map(|i| SipiHertz::try_new(i as f64 * df).expect("finite grid point"))
+        .collect::<Vec<_>>();
+
+    let mut stages = Vec::with_capacity(specs.len());
+    for (spec, entry) in specs.iter().zip(loaded) {
+        match entry {
+            Some((net, effective_map)) => {
+                let (network, resampling) = resample_stage_network(&net, &spec.name, &simulation_grid)?;
+                stages.push(AssembledStageV1 {
+                    diagnostic: json!({
+                        "name": spec.name,
+                        "kind": "touchstone",
+                        "source": spec.file_path.clone().or_else(|| Some("<inline content>".into())),
+                        "port_map": {
+                            "requested": spec.port_map.clone(),
+                            "effective": effective_map,
+                            "indices_1_based": {
+                                "tx_plus": net_port_map_indices(&effective_map)[0],
+                                "tx_minus": net_port_map_indices(&effective_map)[1],
+                                "rx_plus": net_port_map_indices(&effective_map)[2],
+                                "rx_minus": net_port_map_indices(&effective_map)[3],
+                            },
+                        },
+                        "resampling": resampling,
+                        "sampleCount": network.sample_count(),
+                        "referenceImpedance": network.reference_impedance().get(),
+                    }),
+                    network,
+                });
+            }
+            None => {
+                let network = build_analytic_stage(spec, ref_z, &simulation_grid)?;
+                stages.push(AssembledStageV1 {
+                    diagnostic: json!({
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "sampleCount": network.sample_count(),
+                        "referenceImpedance": network.reference_impedance().get(),
+                    }),
+                    network,
+                });
+            }
+        }
+    }
+    Ok((simulation_grid, stages, dc_coverage))
+}
+
+/// 1-based Touchstone port numbers for a canonical port-map name.
+fn net_port_map_indices(name: &str) -> [usize; 4] {
+    if name == PORT_MAP_ADJACENT {
+        [1, 2, 3, 4]
+    } else if let Some(rest) = name.strip_prefix("custom:") {
+        let mut indices = [1_usize; 4];
+        for (slot, field) in indices.iter_mut().zip(rest.split(',')) {
+            *slot = field.trim().parse::<usize>().unwrap_or(1);
+        }
+        indices
+    } else {
+        [1, 3, 2, 4]
     }
 }
 
@@ -221,37 +644,52 @@ fn resolve_aggressor_channel(
         let is_next = agg.kind.to_lowercase() == "next";
         let tau = agg.delay_seconds.unwrap_or(100.0e-12);
         create_analytic_coupled_crosstalk_network(simulation_grid, ref_z, coeff, tau, is_next)
-            .map_err(|e| invalid(format!("analytic crosstalk channel failed: {e:?}")))
-    } else if let Some(content) = &agg.channel_content {
+            .map_err(|e| invalid(format!("analytic crosstalk channel failed: {e}")))
+    } else if agg.channel_content.is_some() || agg.channel_file.is_some() {
         let stage = TouchstoneStageSpecV1 {
             name: agg.name.clone(),
             kind: None,
-            file_path: None,
-            file_content: Some(content.clone()),
+            file_path: agg.channel_file.clone(),
+            file_content: agg.channel_content.clone(),
             port_map: None,
             delay_seconds: None,
             line_impedance_ohms: None,
             propagation_velocity_m_per_s: None,
             length_m: None,
         };
-        resolve_stage_network(&stage, base_dir, ref_z, simulation_grid)
-    } else if let Some(file_path) = &agg.channel_file {
-        let stage = TouchstoneStageSpecV1 {
-            name: agg.name.clone(),
-            kind: None,
-            file_path: Some(file_path.clone()),
-            file_content: None,
-            port_map: None,
-            delay_seconds: None,
-            line_impedance_ohms: None,
-            propagation_velocity_m_per_s: None,
-            length_m: None,
-        };
-        resolve_stage_network(&stage, base_dir, ref_z, simulation_grid)
+        let (net, _) = load_touchstone_stage(&stage, base_dir)?;
+        let (network, _) = resample_stage_network(&net, &agg.name, simulation_grid)?;
+        Ok(network)
     } else {
         let tau = agg.delay_seconds.unwrap_or(50.0e-12);
         create_analytic_coupled_crosstalk_network(simulation_grid, ref_z, 0.05, tau, false)
-            .map_err(|e| invalid(format!("default crosstalk channel failed: {e:?}")))
+            .map_err(|e| invalid(format!("default crosstalk channel failed: {e}")))
+    }
+}
+
+/// The explicit stage list, or the single top-level file/content stage.
+fn stage_specs(config: &TouchstoneNetworkChannelConfigV1) -> Result<Vec<TouchstoneStageSpecV1>, DirectRunError> {
+    if let Some(stage_list) = &config.stages {
+        if stage_list.is_empty() {
+            return Err(invalid("stages list must not be empty"));
+        }
+        Ok(stage_list.clone())
+    } else if config.file_path.is_some() || config.file_content.is_some() {
+        Ok(vec![TouchstoneStageSpecV1 {
+            name: "primary_touchstone".into(),
+            kind: Some("touchstone_file".into()),
+            file_path: config.file_path.clone(),
+            file_content: config.file_content.clone(),
+            port_map: config.port_map.clone(),
+            delay_seconds: None,
+            line_impedance_ohms: None,
+            propagation_velocity_m_per_s: None,
+            length_m: None,
+        }])
+    } else {
+        Err(invalid(
+            "must specify either 'stages', 'filePath', or 'fileContent'",
+        ))
     }
 }
 
@@ -321,56 +759,33 @@ pub fn resolve_touchstone_channel_response(
         return Err(invalid("maximum frequency must be greater than zero"));
     }
 
-    let simulation_grid = (0..=last_bin)
-        .map(|i| SipiHertz::try_new(i as f64 * df).unwrap())
+    let specs = stage_specs(&config)?;
+    let (_simulation_grid, stages, _dc_coverage) =
+        assemble_stages(&specs, base_dir, ref_z, df, last_bin)?;
+    let stage_networks = stages
+        .into_iter()
+        .map(|stage| stage.network)
         .collect::<Vec<_>>();
 
-    let stages = if let Some(stage_list) = &config.stages {
-        if stage_list.is_empty() {
-            return Err(invalid("stages list must not be empty"));
-        }
-        let mut built = Vec::with_capacity(stage_list.len());
-        for stage_spec in stage_list {
-            let net = resolve_stage_network(stage_spec, base_dir, ref_z, &simulation_grid)?;
-            built.push(net);
-        }
-        built
-    } else if config.file_path.is_some() || config.file_content.is_some() {
-        let single_spec = TouchstoneStageSpecV1 {
-            name: "primary_touchstone".into(),
-            kind: Some("touchstone_file".into()),
-            file_path: config.file_path.clone(),
-            file_content: config.file_content.clone(),
-            port_map: config.port_map.clone(),
-            delay_seconds: None,
-            line_impedance_ohms: None,
-            propagation_velocity_m_per_s: None,
-            length_m: None,
-        };
-        vec![resolve_stage_network(&single_spec, base_dir, ref_z, &simulation_grid)?]
-    } else {
-        return Err(invalid("must specify either 'stages', 'filePath', or 'fileContent'"));
-    };
-
-    let cascaded_network = cascade_network_stages("total_cascaded_network", &stages)
-        .map_err(|e| invalid(format!("cascading network stages failed: {e:?}")))?;
+    let cascaded_network = cascade_network_stages("total_cascaded_network", &stage_networks)
+        .map_err(|e| invalid(format!("cascading network stages failed: {e}")))?;
 
     let source_term = TerminationParamsV1::new(
         SipiOhms::try_new(config.source_impedance)
             .map_err(|_| invalid("source impedance must be positive"))?,
         config.source_capacitance_f,
     )
-    .map_err(|e| invalid(format!("invalid source termination: {e:?}")))?;
+    .map_err(|e| invalid(format!("invalid source termination: {e}")))?;
 
     let load_term = TerminationParamsV1::new(
         SipiOhms::try_new(config.load_impedance)
             .map_err(|_| invalid("load impedance must be positive"))?,
         config.load_capacitance_f,
     )
-    .map_err(|e| invalid(format!("invalid load termination: {e:?}")))?;
+    .map_err(|e| invalid(format!("invalid load termination: {e}")))?;
 
     let loaded_transfer = calculate_loaded_voltage_transfer(&cascaded_network, source_term, load_term)
-        .map_err(|e| invalid(format!("calculating loaded transfer failed: {e:?}")))?;
+        .map_err(|e| invalid(format!("calculating loaded transfer failed: {e}")))?;
 
     let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
     let (kernel, _) = spectrum_to_discrete_kernel(
@@ -380,7 +795,7 @@ pub fn resolve_touchstone_channel_response(
         config.apply_raised_cosine_window,
         impulse_len,
     )
-    .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e:?}")))?;
+    .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e}")))?;
 
     let impulse_v_per_s = kernel.iter().map(|&v| v / dt).collect::<Vec<_>>();
 
@@ -463,56 +878,37 @@ pub fn run_channel_touchstone_network_json(
         return Err(invalid("maximum frequency must be greater than zero"));
     }
 
-    let simulation_grid = (0..=last_bin)
-        .map(|i| SipiHertz::try_new(i as f64 * df).unwrap())
+    // Assemble stages: either explicitly given stages, or single touchstone file/content.
+    // File stages are resampled explicitly onto the simulation grid; the grid is
+    // truncated to the narrowest measured band instead of extrapolating.
+    let specs = stage_specs(&config)?;
+    let (simulation_grid, assembled, dc_coverage) =
+        assemble_stages(&specs, base_dir, ref_z, df, last_bin)?;
+    let stage_diagnostics = assembled
+        .iter()
+        .map(|stage| stage.diagnostic.clone())
         .collect::<Vec<_>>();
-
-    // Assemble stages: either explicitly given stages, or single touchstone file/content
-    let stages = if let Some(stage_list) = &config.stages {
-        if stage_list.is_empty() {
-            return Err(invalid("stages list must not be empty"));
-        }
-        let mut built = Vec::with_capacity(stage_list.len());
-        for stage_spec in stage_list {
-            let net = resolve_stage_network(stage_spec, base_dir, ref_z, &simulation_grid)?;
-            built.push(net);
-        }
-        built
-    } else if config.file_path.is_some() || config.file_content.is_some() {
-        let single_spec = TouchstoneStageSpecV1 {
-            name: "primary_touchstone".into(),
-            kind: Some("touchstone_file".into()),
-            file_path: config.file_path.clone(),
-            file_content: config.file_content.clone(),
-            port_map: config.port_map.clone(),
-            delay_seconds: None,
-            line_impedance_ohms: None,
-            propagation_velocity_m_per_s: None,
-            length_m: None,
-        };
-        vec![resolve_stage_network(&single_spec, base_dir, ref_z, &simulation_grid)?]
-    } else {
-        return Err(invalid(
-            "must specify either 'stages', 'filePath', or 'fileContent'",
-        ));
-    };
+    let stages = assembled
+        .into_iter()
+        .map(|stage| stage.network)
+        .collect::<Vec<_>>();
 
     // Cascade stages
     let cascaded_network = cascade_network_stages("total_cascaded_network", &stages)
-        .map_err(|e| invalid(format!("cascading network stages failed: {e:?}")))?;
+        .map_err(|e| invalid(format!("cascading network stages failed: {e}")))?;
 
     // Diagnostics
     let grid_diag = assess_frequency_grid_coverage(
         cascaded_network.frequencies(),
         Some(SipiSeconds::try_new(dt).unwrap()),
     )
-    .map_err(|e| invalid(format!("grid assessment failed: {e:?}")))?;
+    .map_err(|e| invalid(format!("grid assessment failed: {e}")))?;
 
     let passivity_diag = evaluate_sampled_passivity(&cascaded_network)
-        .map_err(|e| invalid(format!("passivity assessment failed: {e:?}")))?;
+        .map_err(|e| invalid(format!("passivity assessment failed: {e}")))?;
 
     let reciprocity_diag = evaluate_sampled_reciprocity(&cascaded_network)
-        .map_err(|e| invalid(format!("reciprocity assessment failed: {e:?}")))?;
+        .map_err(|e| invalid(format!("reciprocity assessment failed: {e}")))?;
 
     // Terminations and loaded voltage transfer
     let source_term = TerminationParamsV1::new(
@@ -520,17 +916,17 @@ pub fn run_channel_touchstone_network_json(
             .map_err(|_| invalid("source impedance must be positive"))?,
         config.source_capacitance_f,
     )
-    .map_err(|e| invalid(format!("invalid source termination: {e:?}")))?;
+    .map_err(|e| invalid(format!("invalid source termination: {e}")))?;
 
     let load_term = TerminationParamsV1::new(
         SipiOhms::try_new(config.load_impedance)
             .map_err(|_| invalid("load impedance must be positive"))?,
         config.load_capacitance_f,
     )
-    .map_err(|e| invalid(format!("invalid load termination: {e:?}")))?;
+    .map_err(|e| invalid(format!("invalid load termination: {e}")))?;
 
     let loaded_transfer = calculate_loaded_voltage_transfer(&cascaded_network, source_term, load_term)
-        .map_err(|e| invalid(format!("calculating loaded transfer failed: {e:?}")))?;
+        .map_err(|e| invalid(format!("calculating loaded transfer failed: {e}")))?;
 
     // Single final FD-to-TD transformation
     let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
@@ -541,7 +937,7 @@ pub fn run_channel_touchstone_network_json(
         config.apply_raised_cosine_window,
         impulse_len,
     )
-    .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e:?}")))?;
+    .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e}")))?;
 
     let impulse_v_per_s = kernel.iter().map(|&v| v / dt).collect::<Vec<_>>();
 
@@ -696,16 +1092,7 @@ pub fn run_channel_touchstone_network_json(
         }
     }
 
-    let stage_metadata = stages
-        .iter()
-        .map(|s| {
-            json!({
-                "name": s.name(),
-                "sampleCount": s.sample_count(),
-                "referenceImpedance": s.reference_impedance().get(),
-            })
-        })
-        .collect::<Vec<_>>();
+    let stage_metadata = stage_diagnostics;
     let dfe_invariance_diagnostic = if let Some(dfe_cfg) = &input.rx.dfe {
         if let Some(end_ui) = dfe_cfg.training_end_ui {
             if let (Some(weights_flat), Some(clock_times)) = (
@@ -753,7 +1140,23 @@ pub fn run_channel_touchstone_network_json(
             "frequency_grid_coverage": {
                 "is_uniform": grid_diag.is_uniform,
                 "frequency_step_hz": grid_diag.frequency_step_hz,
+                // `has_dc` is a property of the simulation grid (it always starts
+                // at 0 Hz). `dc_synthesized` is the honest statement about the
+                // data: true when no measured file point sits at f = 0, so the
+                // 0 Hz bin is the lowest measured sample held there.
                 "has_dc": grid_diag.has_dc,
+                "dc_measured": dc_coverage.measured && !kernel_metrics.dc_synthesized,
+                "dc_synthesized": !dc_coverage.measured || kernel_metrics.dc_synthesized,
+                "dc_source_frequency_hz": if dc_coverage.measured {
+                    kernel_metrics.dc_source_frequency_hz
+                } else {
+                    dc_coverage.source_frequency_hz
+                },
+                "dc_method": if dc_coverage.measured && !kernel_metrics.dc_synthesized {
+                    "measured_f=0"
+                } else {
+                    "lowest_measured_frequency_held_at_dc"
+                },
                 "min_frequency_hz": grid_diag.min_frequency_hz,
                 "max_frequency_hz": grid_diag.max_frequency_hz,
                 "nyquist_frequency_hz": grid_diag.nyquist_frequency_hz,

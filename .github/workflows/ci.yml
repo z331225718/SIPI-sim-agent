@@ -20,6 +20,13 @@ jobs:
       - name: Build default native CLI and run channel numerical smoke
         shell: powershell
         run: .\tools\build_windows.ps1
+      - name: Tracked release binary must advertise the default source routes
+        shell: powershell
+        run: |
+          python -B tools\verify_tracked_release_binary_routes.py --source-binary target\x86_64-pc-windows-msvc\release\sipi.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw 'bin/sipi.exe no longer matches the default-feature source build; rebuild the tracked artifact or correct the release-binary product-boundary claim.'
+          }
       - name: Run outside checkout without build tools on PATH
         shell: powershell
         run: |

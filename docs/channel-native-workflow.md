@@ -28,8 +28,14 @@ Start-Process .\results\channel-native-run\report.html
 ```
 
 直接使用 Cargo 时：`cargo build --locked --release -p sipi-cli --bin sipi --features pybert-direct-integration`。
-`channel help`、`commands --json`、`protocols --json` 提供机器可读发现信息。
-所有命令使用现有 `sipi.cli.response.v1` 外层 JSON；错误沿用路径无关的结构化诊断。
+`channel help`、`commands --json`、`protocols --json` 提供机器可读发现信息；argv 型路由
+（`channel help`/`init`/`simulate`/`sweep`、`ami help`/`run`）接受一个尾部 `--json` 并与不带时同义，
+因为输出本来就是 JSON 信封。
+所有命令使用现有 `sipi.cli.response.v1` 外层 JSON；错误沿用路径无关的结构化诊断，诊断 `message`
+现在携带失败阶段自己的原因（例如 DC/网格/端口映射/stage 文件名），不再统一写成 "command failed"。
+
+`includeJitter`/`includeBathtub` 需要分析窗口内至少两个完整 pattern 周期（PRBS9 → ≥1022 UI）；
+512 bit 模板不满足，会以可读原因失败并在 `channel help` 的 `analysis_requirements` 里预先说明。
 
 ## 输入与输出
 
@@ -133,9 +139,10 @@ Build Tools。使用[微软官方运行库说明与下载](https://learn.microso
 
 此模式由 `crates/sipi-channel/src/network_cascade_v1.rs` 与 `crates/sipi-pybert-direct/src/touchstone_channel.rs` 驱动，支持单文件（.s2p / .s4p）、内联 S 参数文本或解析网络级联：
 
-- **Typed 端口映射**：支持 4 端口标准 Touchstone（1=TX+, 2=RX+, 3=TX-, 4=RX-）、相邻差分对（1=TX+, 2=TX-, 3=RX+, 4=RX-）及自定义映射；完整保留 2x2 差分 S 矩阵（$S_{dd11}, S_{dd12}, S_{dd21}, S_{dd22}$），不只取 S21。
+- **Typed 端口映射**：`portMap` 只接受显式取值，未知或拼错的值是 `invalid_input` 并列出可接受取值（不再静默回落到默认映射）。取值：`tx_plus_rx_plus_tx_minus_rx_minus`（标准，1=TX+, 2=RX+, 3=TX-, 4=RX-；别名 `standard`/`default`）、`tx_plus_tx_minus_rx_plus_rx_minus`（相邻差分对，1=TX+, 2=TX-, 3=RX+, 4=RX-；别名 `adjacent`）、以及自定义映射 `custom:P1,P2,P3,P4`（四个 1 起始的 Touchstone 端口号，例如 `custom:1,3,2,4`，四个端口必须各出现一次）。完整保留 2x2 差分 S 矩阵（$S_{dd11}, S_{dd12}, S_{dd21}, S_{dd22}$），不只取 S21。`meta.json` 的 `touchstone_network.stages[].port_map` 记录 `requested`（请求原值）、`effective`（实际生效的规范化名字）与 `indices_1_based`（四个角色对应的 1 起始端口号）。
 - **频域网络级联**：支持 $N \ge 1$ 级网络在频域直接级联（基于精确无求逆的 Redheffer 矩阵星积），不将每段独立转为时域 impulse 拼接，也不使用有理拟合。
-- **完整频网与覆盖诊断**：严检频率严格单调递增性，报告 DC（$f=0$）覆盖状态、网格均匀性与对仿真 Nyquist（$f_{Nyquist} = 1/(2\Delta t)$）的覆盖比例，不隐式插值/缩放。
+- **完整频网与覆盖诊断**：严检频率严格单调递增性，报告 DC（$f=0$）覆盖状态、网格均匀性与对仿真 Nyquist（$f_{Nyquist} = 1/(2\Delta t)$）的覆盖比例。真实 HFSS 导出常从 1 GHz 起扫、没有 0 Hz 点，这种文件现在可用：文件频率轴按仿真网格做**显式复数线性插值**（不按序号对齐），低于实测频带的最低频点按同一规则保持，并在 `touchstone_network.stages[].resampling` 中记录 `method`、`exact_points`、`interpolated_points`、`held_below_band_points`、`max_measured_gap_hz` 与 `max_abs_error_estimate`（以 Catmull-Rom 三次曲线为参照的残差估计）；仿真网格截断到最窄实测频带，绝不外推。
+- **DC 覆盖状态**：`touchstone_network.frequency_grid_coverage` 明确区分测量与合成——`has_dc` 只说明仿真网格从 0 Hz 开始，`dc_measured` 表示确实存在实测 f=0 点，`dc_synthesized` 表示 0 Hz 分箱由最低实测频点（`dc_source_frequency_hz`）外推得到，`dc_method` 取 `measured_f=0` 或 `lowest_measured_frequency_held_at_dc`。合成不是静默行为：`dc_synthesized: true` 就写在 `meta.json` 里。少于两个实测频点的文件（例如单点导出）无法定义网格，会以 `invalid_input` 拒绝并在 message 中点名 stage、来源文件与原因。
 - **无损与有界诊断**：使用数值稳定的二次型特征值分解评估离散采样最大奇异值（$\sigma_{max} \le 1$）与互易性差异（$|S_{12} - S_{21}|$），明确区分诊断与验收门。
 - **负载传递函数与一次最终 FD-to-TD**：计入源/负载复阻抗端接（含 $R_S, C_S, R_L, C_L$ 寄生）与多重反射，计算全网格 $H(f) = V_{load}/V_{half\_open}$，仅在最终执行一次两边对称实 IFFT，严格保留 $t=0$ 原点，不裁切前缀或峰值对齐。
 - **产物与收据**：收据声明 `channel_policy = "touchstone-network-v1"`，`meta.json` 采用 `sipi.channel.touchstone-result.v1` schema，`acceptance` 保持 false；全量导出 `frequency-response.csv`（全部 4 个 S 参数与加载/加窗 $H(f)$）、多级级联节点 `cascade-nodes.csv`、`waveforms.csv`、`channel-impulse.csv`、`report.html` 与 `channel-report.js`。
@@ -144,7 +151,7 @@ Build Tools。使用[微软官方运行库说明与下载](https://learn.microso
 - **PAM4 四电平与三眼统计闭环**：支持 IEEE 802.3ck 标准 Gray 编码 PAM4 调制（00, 01, 11, 10）与 3 门限切片判决；自动计算四电平（$V_0, V_1, V_2, V_3$）、三切片门限（$V_{th,\text{lower/mid/upper}}$）、独立三眼高/眼宽（$EH_{\text{upper/mid/lower}}$, $EW_{\text{upper/mid/lower}}$）与最差眼高/眼宽；依标准计算电平失配比率（$RLM = 3 \min(\Delta V) / (V_3 - V_0)$），统计符号误码率（SER）并映射为 Gray 位误码率（BER），相关指标输出至 `eye-metrics.csv` 并在 HTML 报告中展示。
 - **多通道串扰（NEXT / FEXT）闭环**：支持 8/12/16 端口多对 Touchstone 文件的差分提取及解析耦合模型；支持配置 1~N 个独立 Aggressor，允许定义独立 PRBS 码型、调制模式、幅度、相对时延/相位及异步时钟频率偏移（ppm 漂移）；通过加载网络求解频域串扰传递函数并执行一次 FD-to-TD 得到感应冲激响应，经时域无混叠线性卷积与叠加生成总串扰噪声波形 `crosstalk_noise_v`；计算集成串扰噪声（ICN / $\sigma_{\text{RMS}}$）、峰峰值（$V_{\text{p-p}}$）与信号串扰比（SCR, dB），并在 HTML 报告中提供直观对比卡片。
 - **实测 TX 脉冲响应（Measured TX Pulse Stimulus）闭环**：支持配置实测或通过 TXF-01 拟合提取的单脉冲响应（`measuredPulse`，包含 `pulseResponseV`、采样步长与参考面），通过时域符号线性重叠相加（Overlap-Add, $v_{\text{tx}}[n] = \sum_k s_k \cdot p[n - k \cdot \text{spui}]$）取代生硬的理想矩形保持（Hold）；保证单脉冲输入严格还原原脉冲响应，相继符号以 UI 步长线性叠加并自适应重采样对齐仿真时间网格，为实测发射机与理想发射机在同一物理通道下的眼图与误码对比提供直接闭环。
-- **受约束的均衡（CTLE / FFE）网格扫描与自动调优（`sipi channel sweep`）**：在固定物理通道冲激响应与激励下，批量并发评估 CTLE 极点增益档位（$0 \dots 14\,\text{dB}$）与 TX FFE 抽头组合（前驱/主驱/后驱）；严格执行物理能量归一化约束（$\sum |c_i| \le 1.0$ 且主驱占优）；按最差眼高（Eye Height）或 RLM 进行多维降序排序并导出 `sweep-results.csv`，在 `meta.json` 中记录最优候选参数并完成自动调优闭环。
+- **受约束的均衡（CTLE / FFE）网格扫描与自动调优（`sipi channel sweep`）**：在固定物理通道冲激响应与激励下，批量并发评估 CTLE 极点增益档位（$0 \dots 14\,\text{dB}$）与 TX FFE 抽头组合（前驱/主驱/后驱）；严格执行物理能量归一化约束（$\sum |c_i| \le 1.0$ 且主驱占优）；按最差眼高（Eye Height）或 RLM 进行多维降序排序并导出 `sweep-results.csv`，在 `meta.json` 中记录最优候选参数并完成自动调优闭环。扫描内部执行的是普通 native link，**不开启** `analysis.statisticalEye`，所以 `eye_width_ps` 在 NRZ 候选里没有测量值、`rlm` 只在 PAM4 才有：这两列在未测量时写成 `not_measured`（不是 `0.00`），不参与排序，也不参与最优候选判定；`meta.json` 用 `optimalEyeWidthPs: "not_measured"`、`eyeWidthMeasuredCandidates`、`rlmMeasuredCandidates` 与 `unmeasuredMetricPolicy` 说明这一点。`rankingMetric` 选择 `rlm` 而调制不是 PAM4 时直接以 `invalid_input` 拒绝，而不是给出全 0 排名。`--channel-policy` 与 `simulate` 语义一致：`touchstone-network-v1` 要求 touchstone 通道，其它策略遇到 touchstone 通道同样走网络解析。
 - **IBIS-AMI 规范模型执行网关（`sipi ami run`）**：支持加载执行符合 IBIS 5.0~7.2 标准的 Windows x64 动态链接库（DLL）；实现标准 C 语言 FFI 接口隔离（`AMI_Init`、`AMI_GetWave`、`AMI_Close`）；自动解析与绑定 AMI 树形参数文本，注入冲激响应矩阵与发射/接收波形向量，支持模型内部自适应时钟提取并导出 `clocks.csv`、输出波形 `waveform_out.csv`、回传参数文本 `parameters_out.txt` 与可复核收据 `receipt.json`。
 - **三大经典 SI/PI 对照基准套件**：
   - **S 参数频域基准**：微带线高频衰减（趋肤效应与介质损耗）、过孔/残桩 15 GHz 陷波深度（>20 dB）与 Q 值解析提取，以及 4 端口平衡/不对称差分过孔的全量 16 项混合模 S 矩阵转换（$S_{dd}, S_{cc}, S_{cd}, S_{dc}$）。

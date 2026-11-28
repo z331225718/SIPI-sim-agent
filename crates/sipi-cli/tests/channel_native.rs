@@ -1474,4 +1474,331 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long {
     fn dd4_wave_extend(wave: &mut Vec<f64>, val: f64, count: usize) {
         wave.extend(std::iter::repeat_n(val, count));
     }
+
+    // --- Real AEDT HFSS 3D Layout exports (2026.1) -------------------------
+    //
+    // These are the fixtures recorded by the field defect report, copied out of
+    // `crates/sipi-pybert-direct/tests/fixtures/` into the per-test directory so
+    // the request's relative `filePath` resolves. Nothing is re-generated here.
+
+    fn fixture(root: &Temp, name: &str) -> String {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../sipi-pybert-direct/tests/fixtures")
+            .join(name);
+        let destination = root.0.join(name);
+        fs::copy(&source, &destination)
+            .unwrap_or_else(|error| panic!("copy fixture {}: {error}", source.display()));
+        name.to_owned()
+    }
+
+    /// Single-file Touchstone request with the real export's own frequency axis.
+    fn touchstone_file_request(file: &str) -> Value {
+        let mut request: Value = serde_json::from_slice(TEMPLATE_TOUCHSTONE).unwrap();
+        request["timebase"]["nbits"] = 256.into();
+        request["channel"]["value"] = serde_json::json!({
+            "filePath": file,
+            "referenceImpedance": 50.0,
+            "sourceImpedance": 50.0,
+            "loadImpedance": 50.0,
+            "applyRaisedCosineWindow": false,
+            "frequencyStepHz": 125e6,
+            "frequencyMaxHz": 64e9,
+            "impulseLength": 1e-9
+        });
+        request
+    }
+
+    fn meta_at(dir: &std::path::Path) -> Value {
+        serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn real_hfss_scan_without_dc_is_accepted_and_reports_synthesized_dc() {
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_1_64ghz_nodc.s4p");
+        let request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "nodc");
+        assert!(output.status.success(), "{output:?}");
+        let receipt = result(&output);
+        assert_eq!(receipt["status"], "complete");
+        assert_eq!(receipt["channel_policy"], "touchstone-network-v1");
+
+        let meta = meta_at(&root.0.join("nodc"));
+        let coverage = &meta["diagnostics"]["touchstone_network"]["frequency_grid_coverage"];
+        // The simulation grid always starts at 0 Hz, but this export has no
+        // measured 0 Hz point: the DC bin is synthesized and must say so.
+        assert_eq!(coverage["has_dc"], true);
+        assert_eq!(coverage["dc_measured"], false);
+        assert_eq!(coverage["dc_synthesized"], true);
+        assert_eq!(coverage["dc_source_frequency_hz"], 1.0e9);
+        assert_eq!(coverage["dc_method"], "lowest_measured_frequency_held_at_dc");
+
+        let resampling = &meta["diagnostics"]["touchstone_network"]["stages"][0]["resampling"];
+        assert_eq!(resampling["measured_min_hz"], 1.0e9);
+        assert_eq!(resampling["measured_max_hz"], 64.0e9);
+        assert_eq!(resampling["method"], "linear_complex_in_frequency");
+        assert!(resampling["held_below_band_points"].as_u64().unwrap() > 0);
+        assert!(resampling["max_abs_error_estimate"].is_number());
+
+        // The measured band is used, not extrapolated: the last grid point is
+        // the 64 GHz bin and no point lies above the data.
+        let (headers, rows) = csv(root.0.join("nodc/frequency-response.csv"));
+        assert_eq!(headers[0], "frequency_hz");
+        assert_eq!(rows.last().unwrap()[0], 64.0e9);
+    }
+
+    #[test]
+    fn real_hfss_scan_with_dc_reports_measured_dc() {
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+        let request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "with_dc");
+        assert!(output.status.success(), "{output:?}");
+        let coverage = &meta_at(&root.0.join("with_dc"))["diagnostics"]["touchstone_network"]
+            ["frequency_grid_coverage"];
+        assert_eq!(coverage["dc_measured"], true);
+        assert_eq!(coverage["dc_synthesized"], false);
+        assert_eq!(coverage["dc_source_frequency_hz"], 0.0);
+        assert_eq!(coverage["dc_method"], "measured_f=0");
+    }
+
+    #[test]
+    fn single_point_hfss_export_is_rejected_with_a_locatable_reason() {
+        // D1/D1b: a one-point real export cannot define a grid. The failure must
+        // name the stage, the file and the two-point requirement instead of the
+        // old `cli.stdin-json.v1 / "command failed"` text.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_1pt.s4p");
+        let request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "one_point");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!root.0.join("one_point/receipt.json").exists());
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(diagnostic.contains("\"code\":\"invalid_input\""), "{diagnostic}");
+        assert!(diagnostic.contains("aedt_hfss_1pt.s4p"), "{diagnostic}");
+        assert!(diagnostic.contains("at least two measured frequency points"), "{diagnostic}");
+        assert!(!diagnostic.contains("\"message\":\"command failed\""), "{diagnostic}");
+        // The diagnostic stays path-independent: no absolute temp path leaks.
+        assert!(!diagnostic.contains(&root.0.to_string_lossy().to_string()), "{diagnostic}");
+    }
+
+    #[test]
+    fn uniform_and_nonuniform_touchstone_grids_produce_different_impulse_responses() {
+        // D2: the two fixtures carry identical S data at 0/0.1/0.2/0.3 GHz and
+        // 0/0.1/0.5/1.0 GHz. Index-order alignment used to produce a
+        // bit-identical impulse response for both, i.e. the frequency labels
+        // were ignored.
+        let root = Temp::new();
+        let mut responses = Vec::new();
+        for (name, fixture_name) in [
+            ("uniform", "uniform_0_01_02_03.s4p"),
+            ("nonuniform", "nonuniform_0_01_05_10.s4p"),
+        ] {
+            let file = fixture(&root, fixture_name);
+            let request = touchstone_file_request(&file);
+            let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), name);
+            assert!(output.status.success(), "{name}: {output:?}");
+            let dir = root.0.join(name);
+            let impulse = fs::read(dir.join("channel-impulse.csv")).unwrap();
+            let (_, rows) = csv(dir.join("frequency-response.csv"));
+            let resampling =
+                meta_at(&dir)["diagnostics"]["touchstone_network"]["stages"][0]["resampling"].clone();
+            responses.push((
+                format!("{:x}", Sha256::digest(&impulse)),
+                rows.last().unwrap()[0],
+                resampling,
+            ));
+        }
+        let (uniform_sha, uniform_last_hz, uniform_resampling) = &responses[0];
+        let (nonuniform_sha, nonuniform_last_hz, nonuniform_resampling) = &responses[1];
+        assert_ne!(uniform_sha, nonuniform_sha, "impulse response ignored the frequency axis");
+        // Grid truncated to the narrowest measured band of each file.
+        assert_eq!(*uniform_last_hz, 250.0e6);
+        assert_eq!(*nonuniform_last_hz, 1.0e9);
+        assert_eq!(uniform_resampling["method"], "linear_complex_in_frequency");
+        assert_eq!(uniform_resampling["measured_points"], 4);
+        assert_eq!(nonuniform_resampling["measured_points"], 4);
+        // The sparse 0/0.1/0.5/1.0 GHz file spans a 4-bin gap; the uniform one
+        // spans 0.8 bins. Same S data, different real frequency spacing.
+        assert_eq!(uniform_resampling["max_measured_gap_bins"], 0.8);
+        assert_eq!(nonuniform_resampling["max_measured_gap_bins"], 4.0);
+        assert!(uniform_resampling["max_abs_error_estimate"].is_number());
+        assert!(nonuniform_resampling["max_abs_error_estimate"].is_number());
+    }
+
+    #[test]
+    fn unknown_port_map_is_rejected_and_the_effective_map_is_recorded() {
+        // D3: an unknown value used to fall back to the default map silently.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+
+        let mut misspelled = touchstone_file_request(&file);
+        misspelled["channel"]["value"]["portMap"] = "typo_xyz".into();
+        let output = root.run_touchstone(&serde_json::to_vec(&misspelled).unwrap(), "bad_map");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!root.0.join("bad_map/receipt.json").exists());
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(diagnostic.contains("unknown portMap 'typo_xyz'"), "{diagnostic}");
+        for accepted in [
+            "tx_plus_rx_plus_tx_minus_rx_minus",
+            "tx_plus_tx_minus_rx_plus_rx_minus",
+            "custom:P1,P2,P3,P4",
+        ] {
+            assert!(diagnostic.contains(accepted), "missing {accepted}: {diagnostic}");
+        }
+
+        // `custom:` is the string form of PortMapV1::Custom and is accepted.
+        let mut custom = touchstone_file_request(&file);
+        custom["channel"]["value"]["portMap"] = "custom:1,3,2,4".into();
+        let output = root.run_touchstone(&serde_json::to_vec(&custom).unwrap(), "custom_map");
+        assert!(output.status.success(), "{output:?}");
+        let port_map =
+            meta_at(&root.0.join("custom_map"))["diagnostics"]["touchstone_network"]["stages"][0]
+                ["port_map"]
+                .clone();
+        assert_eq!(port_map["requested"], "custom:1,3,2,4");
+        assert_eq!(port_map["effective"], "custom:1,3,2,4");
+        assert_eq!(port_map["indices_1_based"]["tx_plus"], 1);
+        assert_eq!(port_map["indices_1_based"]["tx_minus"], 3);
+        assert_eq!(port_map["indices_1_based"]["rx_plus"], 2);
+        assert_eq!(port_map["indices_1_based"]["rx_minus"], 4);
+
+        // Omitting portMap records the effective default instead of hiding it.
+        let default_request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&default_request).unwrap(), "default_map");
+        assert!(output.status.success(), "{output:?}");
+        let port_map =
+            meta_at(&root.0.join("default_map"))["diagnostics"]["touchstone_network"]["stages"][0]
+                ["port_map"]
+                .clone();
+        assert!(port_map["requested"].is_null());
+        assert_eq!(port_map["effective"], "tx_plus_rx_plus_tx_minus_rx_minus");
+    }
+
+    #[test]
+    fn sweep_reports_unmeasured_columns_instead_of_zero_and_honors_the_policy() {
+        // D5: the sweep never enables analysis.statisticalEye, so eye_width_ps
+        // is unmeasured for NRZ and rlm only exists for PAM4. Both used to be
+        // written as 0.00 / empty while meta.json claimed an optimal 0.0.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+        let mut request = touchstone_file_request(&file);
+        request["sweep"] = serde_json::json!({
+            "ctlePeakingGainDb": [0.0, 3.0],
+            "txFfePrecursor": [-0.1],
+            "txFfePostcursor": [-0.1],
+            "rankingMetric": "eye_height_worst_v"
+        });
+        let request_file = root.0.join("sweep_request.json");
+        fs::write(&request_file, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
+        let out_dir = root.0.join("sweep_out");
+        let output = cli(&[
+            "channel",
+            "sweep",
+            request_file.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--channel-policy",
+            "touchstone-network-v1",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let csv_text = fs::read_to_string(out_dir.join("sweep-results.csv")).unwrap();
+        let header = csv_text.lines().next().unwrap();
+        let eye_width_column = header.split(',').position(|name| name == "eye_width_ps").unwrap();
+        let rlm_column = header.split(',').position(|name| name == "rlm").unwrap();
+        let data_rows = csv_text.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(data_rows.len(), 2);
+        for row in &data_rows {
+            let fields = row.split(',').collect::<Vec<_>>();
+            assert_eq!(fields[eye_width_column], "not_measured", "{row}");
+            assert_eq!(fields[rlm_column], "not_measured", "{row}");
+            assert_ne!(fields[eye_width_column], "0.00");
+        }
+        let meta = meta_at(&out_dir);
+        assert_eq!(meta["optimalEyeWidthPs"], "not_measured");
+        assert_eq!(meta["eyeWidthMeasuredCandidates"], 0);
+        assert_eq!(meta["rlmMeasuredCandidates"], 0);
+        assert_eq!(meta["rankingMetric"], "eye_height_worst_v");
+        assert!(meta["unmeasuredMetricPolicy"].is_string());
+        // Ranking still uses the measured eye height, which is positive.
+        assert!(meta["optimalEyeHeightV"].as_f64().unwrap() > 0.0);
+
+        // `--channel-policy touchstone-network-v1` is no longer ignored: a
+        // metallic-line request under that policy is rejected, not re-routed.
+        let mut metallic = input();
+        metallic["timebase"]["nbits"] = 64.into();
+        metallic["sweep"] = request["sweep"].clone();
+        let metallic_file = root.0.join("metallic_sweep.json");
+        fs::write(&metallic_file, serde_json::to_vec(&metallic).unwrap()).unwrap();
+        let output = cli(&[
+            "channel",
+            "sweep",
+            metallic_file.to_str().unwrap(),
+            "--output-dir",
+            root.0.join("metallic_sweep_out").to_str().unwrap(),
+            "--channel-policy",
+            "touchstone-network-v1",
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("--channel-policy touchstone-network-v1 requires a touchstone channel"));
+
+        // RLM is only measured for PAM4; asking to rank NRZ by it must fail
+        // loudly instead of ranking a column that is always empty.
+        let mut rlm_request = request.clone();
+        rlm_request["sweep"]["rankingMetric"] = "rlm".into();
+        let rlm_file = root.0.join("rlm_sweep.json");
+        fs::write(&rlm_file, serde_json::to_vec(&rlm_request).unwrap()).unwrap();
+        let output = cli(&[
+            "channel",
+            "sweep",
+            rlm_file.to_str().unwrap(),
+            "--output-dir",
+            root.0.join("rlm_sweep_out").to_str().unwrap(),
+            "--channel-policy",
+            "touchstone-network-v1",
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("rankingMetric 'rlm' requires PAM-4 modulation"));
+    }
+
+    #[test]
+    fn jitter_on_a_short_pattern_names_the_required_bit_count() {
+        // D6: 512 bits is one PRBS9 period; DDJ decomposition needs two.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+        let mut request = touchstone_file_request(&file);
+        // The shipped PRBS9 template is 512 bits: exactly one pattern period.
+        request["timebase"]["nbits"] = 512.into();
+        request["analysis"]["includeJitter"] = true.into();
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "short_jitter");
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(diagnostic.contains("at least two full PRBS periods"), "{diagnostic}");
+        assert!(diagnostic.contains("1022 UI"), "{diagnostic}");
+        assert!(diagnostic.contains("512 UI"), "{diagnostic}");
+        assert!(diagnostic.contains("timebase.nbits"), "{diagnostic}");
+
+        // `channel help` advertises the requirement up front.
+        let help = cli(&["channel", "help"]);
+        assert!(help.status.success(), "{help:?}");
+        let requirements = &result(&help)["analysis_requirements"]["includeJitter"];
+        assert!(requirements.as_str().unwrap().contains("1022"), "{requirements}");
+    }
+
+    #[test]
+    fn argv_help_routes_accept_a_trailing_json_flag() {
+        // D7: callers habitually append `--json`; the argv routes already answer
+        // with the JSON envelope, so a single trailing flag must be stripped.
+        let channel = cli(&["channel", "help", "--json"]);
+        assert!(channel.status.success(), "{channel:?}");
+        assert_eq!(result(&channel)["schema"], "sipi.channel.native-help.v1");
+        let ami = cli(&["ami", "help", "--json"]);
+        assert!(ami.status.success(), "{ami:?}");
+        assert_eq!(result(&ami)["schema"], "sipi.ami.help.v1");
+        // Only a trailing flag is stripped: extra arguments still fail closed.
+        assert_eq!(cli(&["channel", "help", "extra", "--json"]).status.code(), Some(64));
+        assert_eq!(cli(&["channel", "help", "--json", "extra"]).status.code(), Some(64));
+    }
 }
