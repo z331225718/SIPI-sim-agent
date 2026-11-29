@@ -1593,6 +1593,18 @@ struct CommandService;
 
 fn main() {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "pybert-direct-integration")]
+    if let [flag, job_path, result_path] = &arguments[..]
+        && flag == "__internal-ami-worker"
+    {
+        match ami_cli::run_isolated_worker(Path::new(job_path), Path::new(result_path)) {
+            Ok(()) => process::exit(0),
+            Err(message) => {
+                eprintln!("{message}");
+                process::exit(3);
+            }
+        }
+    }
     let command = arguments.first().map_or("help", String::as_str);
     let response = if let Some(descriptor) = descriptor_for_route(&arguments)
         && descriptor.availability == CommandAvailabilityV1::Unavailable

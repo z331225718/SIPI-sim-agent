@@ -1247,8 +1247,10 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long {
             .expect("compile mock AMI DLL");
         assert!(status.success());
 
+        let dll_sha256 = format!("{:x}", sha2::Sha256::digest(fs::read(&dll_path).unwrap()));
         let req = serde_json::json!({
             "dllPath": dll_path.to_str().unwrap(),
+            "dllSha256": dll_sha256,
             "sampleIntervalS": 1.0e-12,
             "bitTimeS": 1.0e-11,
             "impulseMatrix": [0.0, 1.0],
@@ -1288,11 +1290,96 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long {
         let meta: Value = serde_json::from_slice(&fs::read(out_dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta["getWaveExecuted"], true);
         assert_eq!(meta["clockCount"], 1);
+        assert_eq!(meta["dllHashVerified"], true);
+        assert_eq!(meta["executionIsolation"], "subprocess");
 
         assert!(out_dir.join("receipt.json").is_file());
         let receipt: Value = serde_json::from_slice(&fs::read(out_dir.join("receipt.json")).unwrap()).unwrap();
         assert_eq!(receipt["status"], "complete");
         assert_eq!(receipt["command"], "ami run");
+        assert_eq!(receipt["dllHashVerified"], true);
+        assert_eq!(receipt["executionIsolation"], "subprocess");
+
+        // Omitting dllSha256 without explicit allowUnverifiedDll must fail closed (exit 2)
+        let unverified_req = serde_json::json!({
+            "dllPath": dll_path.to_str().unwrap(),
+            "sampleIntervalS": 1.0e-12,
+            "bitTimeS": 1.0e-11,
+            "impulseMatrix": [0.0, 1.0],
+            "rows": 2,
+            "aggressors": 0
+        });
+        let unverified_req_file = root.0.join("ami_unverified_req.json");
+        fs::write(&unverified_req_file, serde_json::to_vec_pretty(&unverified_req).unwrap()).unwrap();
+        let unverified_out = root.0.join("ami_out_unverified");
+        let rejected = cli(&[
+            "ami",
+            "run",
+            unverified_req_file.to_str().unwrap(),
+            "--output-dir",
+            unverified_out.to_str().unwrap(),
+        ]);
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        let rejected_json: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+        assert_eq!(rejected_json["status"], "invalid");
+        assert_eq!(rejected_json["diagnostic_count"], 1);
+        let rejected_diag: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(rejected_diag["code"], "invalid_input");
+    }
+
+    #[test]
+    fn ami_run_isolates_crashing_vendor_dll_in_subprocess() {
+        let root = Temp::new();
+        let crash_source = r#"
+#![allow(unsafe_op_in_unsafe_fn)]
+use std::ffi::{c_char, c_long, c_void};
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AMI_Init(_matrix: *mut f64, _rows: c_long, _aggressors: c_long, _dt: f64, _bit: f64, _params: *mut c_char, _out: *mut *mut c_char, _handle: *mut *mut c_void, _msg: *mut *mut c_char) -> c_long {
+    std::process::abort();
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long { 1 }
+"#;
+        let src_path = root.0.join("crash_ami.rs");
+        fs::write(&src_path, crash_source).unwrap();
+        let dll_path = root.0.join("crash_ami.dll");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(rustc)
+            .args(["--crate-type", "cdylib", "--edition", "2024"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&dll_path)
+            .status()
+            .expect("compile crashing mock AMI DLL");
+        assert!(status.success());
+
+        let dll_sha256 = format!("{:x}", sha2::Sha256::digest(fs::read(&dll_path).unwrap()));
+        let req = serde_json::json!({
+            "dllPath": dll_path.to_str().unwrap(),
+            "dllSha256": dll_sha256,
+            "sampleIntervalS": 1.0e-12,
+            "bitTimeS": 1.0e-11,
+            "impulseMatrix": [0.0, 1.0],
+            "rows": 2,
+            "aggressors": 0
+        });
+        let req_file = root.0.join("crash_req.json");
+        fs::write(&req_file, serde_json::to_vec_pretty(&req).unwrap()).unwrap();
+        let out_dir = root.0.join("crash_out");
+
+        let output = cli(&[
+            "ami",
+            "run",
+            req_file.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+        ]);
+        // Parent `sipi` must survive the child DLL abort and report structured exit code 3
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["status"], "invalid");
+        assert_eq!(body["diagnostic_count"], 1);
+        assert!(!output.stderr.is_empty());
     }
 
     #[test]
