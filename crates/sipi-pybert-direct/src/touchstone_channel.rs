@@ -32,11 +32,181 @@ use crate::{
     strict_simulation_input_json, write_simulation_artifacts_with_schema_and_backend,
 };
 
+/// Largest measured S21 phase rotation per interpolation segment that is
+/// treated as benign. Above it `resampling` emits an explicit warning, because
+/// the chord-vs-arc magnitude deficit of complex linear interpolation becomes
+/// comparable to the tolerances this path is held to.
+const MAX_PHASE_STEP_DEG: f64 = 10.0;
+
 pub const TOUCHSTONE_CHANNEL_POLICY_V1: &str = "touchstone-network-v1";
 pub const TOUCHSTONE_RESULT_SCHEMA_V1: &str = "sipi.channel.touchstone-result.v1";
 
 fn invalid(message: impl Into<String>) -> DirectRunError {
     DirectRunError::Json(format!("touchstone network channel: {}", message.into()))
+}
+
+/// Interpolate one complex sample between two measured neighbours.
+///
+/// Inside `(-180°, 180°]` of rotation the phasor is interpolated along the
+/// chord, which is the documented behaviour and what the chord-attenuation
+/// warning describes.
+///
+/// Beyond 180° the chord is not merely attenuated, it crosses to the wrong side
+/// of the origin: walking the straight line between `0.956∠-40°` and
+/// `0.954∠-240°` passes through `0.166∠139°`, so a grid point halfway between
+/// two measured rows lands 15 dB low and 180° out of phase. That is exactly
+/// what a coarse decimation of a long channel does — the real ADS channel
+/// decimated to a 0.5 GHz step rotates 200° per point. There the phasor is
+/// interpolated along its arc instead (magnitude linear, phase linear), using
+/// the same causal unwrap as the DC fit: a passive network's phase falls with
+/// frequency, so a positive principal step is the aliased image of a step in
+/// `(-360, -180)`.
+fn interpolate_complex(
+    a: sipi_types::Complex64,
+    b: sipi_types::Complex64,
+    t: f64,
+) -> sipi_types::Complex64 {
+    let chord = |a: sipi_types::Complex64, b: sipi_types::Complex64, t: f64| {
+        sipi_types::Complex64::try_new(
+            a.real() + (b.real() - a.real()) * t,
+            a.imaginary() + (b.imaginary() - a.imaginary()) * t,
+        )
+        .expect("linear interpolation of finite measured values stays finite")
+    };
+    let phase_a = a.imaginary().atan2(a.real());
+    let phase_b = b.imaginary().atan2(b.real());
+    let mut step = phase_b - phase_a;
+    while step > std::f64::consts::PI {
+        step -= 2.0 * std::f64::consts::PI;
+    }
+    while step <= -std::f64::consts::PI {
+        step += 2.0 * std::f64::consts::PI;
+    }
+    if step > 0.0 {
+        step -= 2.0 * std::f64::consts::PI;
+    }
+    if step >= -std::f64::consts::PI {
+        return chord(a, b, t);
+    }
+    let phase = phase_a + step * t;
+    let magnitude_a = a.real().hypot(a.imaginary());
+    let magnitude_b = b.real().hypot(b.imaginary());
+    let magnitude = magnitude_a + (magnitude_b - magnitude_a) * t;
+    sipi_types::Complex64::try_new(magnitude * phase.cos(), magnitude * phase.sin())
+        .expect("arc interpolation of finite measured values stays finite")
+}
+
+/// S11, S12, S21, S22 — the physical role each parameter plays when its DC
+/// limit is extrapolated. A reflection coefficient may be negative at DC and
+/// its sign carries no information. A through path may also be negative at DC
+/// (a crossed differential pair, a reversed transformer), so the sign is only
+/// treated as a lost-turn signature when the whole-turn lattice of the grid can
+/// flip it — i.e. when the lowest measured frequency is not a whole multiple of
+/// the measured step; see `PhaseFitV1::validate`.
+const DC_PARAMETER_ROLES: [sipi_channel::DcParameterRoleV1; 4] = [
+    sipi_channel::DcParameterRoleV1::Reflection,
+    sipi_channel::DcParameterRoleV1::Transmission,
+    sipi_channel::DcParameterRoleV1::Transmission,
+    sipi_channel::DcParameterRoleV1::Reflection,
+];
+
+const DC_PARAMETER_NAMES: [&str; 4] = ["s11", "s12", "s21", "s22"];
+
+/// Everything needed to write a refusal record when the DC bin cannot be
+/// synthesized honestly.
+///
+/// The run must not continue: a DC bin that carries the wrong sign flips the
+/// whole channel, and there is no in-band signal that would reveal it. The
+/// caller writes this record as `meta.json` and exits non-zero.
+#[derive(Debug)]
+struct DcSynthesisRefusalV1 {
+    stage_name: String,
+    parameter: &'static str,
+    source_frequency_hz: f64,
+    measured_step_hz: f64,
+    measured_rows: usize,
+    cause: String,
+}
+
+impl DcSynthesisRefusalV1 {
+    fn diagnostic(&self) -> Value {
+        json!({
+            "schema": "sipi.channel.dc-synthesis-refusal.v1",
+            "channel_policy": TOUCHSTONE_CHANNEL_POLICY_V1,
+            "status": "refused",
+            "dc_bin_synthesized": false,
+            "stage": self.stage_name,
+            "parameter": self.parameter,
+            "source_frequency_hz": self.source_frequency_hz,
+            // The grid the fit saw, so the reader can check the bound himself:
+            // one turn per measured step is 1/measured_step_hz seconds.
+            "measured_step_hz": self.measured_step_hz,
+            "measured_rows": self.measured_rows,
+            "cause": self.cause,
+            "rule": "a DC bin is written only when the de-delayed phase fit is the ramp of a passive \
+                     network: group delay >= 0, group delay <= one turn per measured step (1/step \
+                     seconds, a property of the grid rather than of the channel), and, for a through \
+                     path, a DC limit that is not negative unless a polarity inversion is \
+                     distinguishable from a lost whole turn. That last test is the whole-turn \
+                     lattice: a whole turn shifts phi_0 by 360 deg times f_min/step, so when f_min \
+                     is a whole multiple of the step every alias moves the intercept by whole turns, \
+                     the measured sign stands, and a negative DC transmission is written; otherwise \
+                     some alias crosses the real axis, the sign is a coin flip, and the run is \
+                     refused. A negative DC transmission is physical (a crossed differential pair, a \
+                     reversed transformer); it is only treated as a lost-turn signature when the \
+                     lattice can flip it.",
+            "remedy": "supply a denser sweep (a measured step below 180 deg of phase rotation, or \
+                       short enough that the delay is below one turn per step), or provide a measured \
+                       f = 0 row",
+        })
+    }
+}
+
+/// Failure of one stage's resampling, split so a refused DC bin can be told
+/// apart from an ordinary input error and reported as such.
+#[derive(Debug)]
+enum StageResampleErrorV1 {
+    /// The DC bin could not be synthesized honestly; the run must not continue.
+    DcRefused(DcSynthesisRefusalV1),
+    Other(DirectRunError),
+}
+
+impl From<StageResampleErrorV1> for DirectRunError {
+    fn from(error: StageResampleErrorV1) -> Self {
+        match error {
+            StageResampleErrorV1::DcRefused(refusal) => invalid(format!(
+                "DC synthesis refused for {} on stage '{}': {}",
+                refusal.parameter, refusal.stage_name, refusal.cause
+            )),
+            StageResampleErrorV1::Other(error) => error,
+        }
+    }
+}
+
+/// Write the refusal record into the output directory that the CLI already
+/// claimed for this run, then return the error that makes the CLI exit 2.
+///
+/// The artifacts of a refused run are deliberately minimal: `request.json` is
+/// written by the CLI before the route runs, and `meta.json` here says what was
+/// refused and why. No waveforms, no impulse response, no receipt — a partial
+/// run must not look like a finished one.
+fn refuse_dc_synthesis(
+    output_dir: &Path,
+    refusal: &DcSynthesisRefusalV1,
+) -> DirectRunError {
+    let meta_path = output_dir.join("meta.json");
+    let bytes = serde_json::to_vec_pretty(&refusal.diagnostic())
+        .expect("refusal record is serializable");
+    if let Err(error) = fs::write(&meta_path, bytes) {
+        return invalid(format!(
+            "DC synthesis refused ({} on {}.{}), and the refusal record could not be written: {error}",
+            refusal.cause, refusal.stage_name, refusal.parameter
+        ));
+    }
+    invalid(format!(
+        "DC synthesis refused for {}: {} — meta.json records dc_bin_synthesized: false",
+        refusal.parameter, refusal.cause
+    ))
 }
 
 fn resource_limit() -> DirectRunError {
@@ -329,21 +499,186 @@ fn is_file_stage(stage: &TouchstoneStageSpecV1) -> bool {
     )
 }
 
+/// How one simulation-grid point was produced. The three variants partition
+/// the grid exactly: every point is one of them and only one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GridClassV1 {
+    /// The grid point coincides bit-for-bit with a measured sample.
+    Exact,
+    /// The grid point lies inside the measured band and was interpolated.
+    Interpolated,
+    /// The grid point lies below the measured band and was extrapolated from
+    /// the de-delayed DC model (or held from the lowest measured sample when
+    /// no model could be fitted).
+    Extrapolated,
+}
+
+/// How a stage's f = 0 bin was obtained, for the `meta.json` DC record.
+struct StageDcSynthesisV1 {
+    synthesized: bool,
+    source_frequency_hz: f64,
+    /// S11, S12, S21, S22 — in that order: how the magnitude and phase were
+    /// obtained.
+    parameters: [sipi_channel::DcMagnitudeExtrapolationV1; 4],
+    /// The complex value actually written into the f = 0 bin.
+    values: [sipi_types::Complex64; 4],
+}
+
+/// De-delayed linear model of one file stage, used both for the f = 0 bin and
+/// for the grid points between 0 Hz and the measured band.
+struct StageDcModelV1 {
+    models: [sipi_channel::DcLinearModelV1; 4],
+}
+
+impl StageDcModelV1 {
+    fn value_at(&self, frequency_hz: f64) -> sipi_channel::TwoPortS {
+        let evaluate = |model: sipi_channel::DcLinearModelV1| {
+            let magnitude = model.magnitude_at(frequency_hz).max(0.0);
+            let phase = model.phase_deg_at(frequency_hz).to_radians();
+            sipi_types::Complex64::try_new(magnitude * phase.cos(), magnitude * phase.sin())
+                .expect("de-delayed model of finite measurements stays finite")
+        };
+        sipi_channel::TwoPortS {
+            s11: evaluate(self.models[0]),
+            s12: evaluate(self.models[1]),
+            s21: evaluate(self.models[2]),
+            s22: evaluate(self.models[3]),
+        }
+    }
+}
+
+/// Complex series of the four S parameters, in S11/S12/S21/S22 order.
+///
+/// `sipi_channel`'s DC fit takes `rustfft` complexes, so the typed values are
+/// converted once here instead of inside every fit call.
+fn parameter_series(
+    samples: &[sipi_channel::TwoPortS],
+) -> [Vec<rustfft::num_complex::Complex<f64>>; 4] {
+    let column = |get: fn(&sipi_channel::TwoPortS) -> sipi_types::Complex64| {
+        samples
+            .iter()
+            .map(|sample| {
+                let value = get(sample);
+                rustfft::num_complex::Complex::new(value.real(), value.imaginary())
+            })
+            .collect::<Vec<_>>()
+    };
+    [
+        column(|s| s.s11),
+        column(|s| s.s12),
+        column(|s| s.s21),
+        column(|s| s.s22),
+    ]
+}
+
+/// Build the f = 0 sample of a measured stage when the sweep starts above DC.
+///
+/// The DC limit of a passive network is real, but "real" does not mean "the
+/// real part of the lowest measured sample": that sample is a phase-rotated
+/// phasor, and past 90 deg of rotation its real part has crossed zero. Taking
+/// the sign from it — the previous rule — flips the whole DC gain: on the real
+/// 0.25 m ADS channel truncated to 0.25 GHz, `S21 = 0.966 @ -100 deg` gave
+/// `sum(channel_impulse) = -0.969` where the measured DC gain is `+0.968`.
+///
+/// The fit removes the linear delay ramp `phi(f) = phi_0 - 360*tau*f` first, so
+/// `phi_0` is a property of the network rather than of where the sweep started.
+/// A lossless line has `phi_0 = 0` and lands on `+1`; a reflection lands on the
+/// side its DC value actually has. Only the real part is written into the bin
+/// because a DC bin must be real for Hermitian symmetry; the fitted `phi_0`
+/// that produced it is reported in the record.
+fn synthesize_dc_sample(
+    stage_name: &str,
+    measured: &[SipiHertz],
+    samples: &[sipi_channel::TwoPortS],
+) -> Result<
+    (
+        sipi_channel::TwoPortS,
+        [sipi_channel::DcMagnitudeExtrapolationV1; 4],
+        [sipi_types::Complex64; 4],
+        StageDcModelV1,
+    ),
+    DcSynthesisRefusalV1,
+> {
+    let series = parameter_series(samples);
+    let mut models = [sipi_channel::DcLinearModelV1 {
+        magnitude_intercept: 0.0,
+        magnitude_slope_per_hz: 0.0,
+        phase_intercept_deg: 0.0,
+        group_delay_s: 0.0,
+        magnitude_points: 0,
+        phase_points: 0,
+        aliased_steps: 0,
+        largest_phase_step_deg: 0.0,
+    }; 4];
+    let mut records = [sipi_channel::DcMagnitudeExtrapolationV1 {
+        method: sipi_channel::DcSynthesisMethodV1::Measured,
+        points_used: 0,
+        value: 0.0,
+        phase_fit_deg: 0.0,
+        group_delay_s: 0.0,
+        points_used_phase: 0,
+        aliased_steps: 0,
+        largest_phase_step_deg: 0.0,
+    }; 4];
+    let measured_step_hz = if measured.len() >= 2 {
+        measured[1].get() - measured[0].get()
+    } else {
+        0.0
+    };
+    for (index, (slot, values)) in records.iter_mut().zip(series.iter()).enumerate() {
+        let refusal = |cause: String| DcSynthesisRefusalV1 {
+            stage_name: stage_name.to_owned(),
+            parameter: DC_PARAMETER_NAMES[index],
+            source_frequency_hz: measured[0].get(),
+            measured_step_hz,
+            measured_rows: measured.len(),
+            cause,
+        };
+        models[index] =
+            sipi_channel::fit_dc_linear_model_for_role(measured, values, DC_PARAMETER_ROLES[index])
+                .map_err(|e| refusal(format!("DC model fit failed: {e}")))?;
+        let (record, _) = sipi_channel::extrapolate_spectrum_at_dc_for_role(
+            measured,
+            values,
+            DC_PARAMETER_ROLES[index],
+        )
+        .map_err(|e| refusal(format!("DC extrapolation failed: {e}")))?;
+        *slot = record;
+    }
+    // Hermitian symmetry requires a real DC bin; the imaginary residue is the
+    // fitted phase intercept, which the record carries.
+    let values = [0_usize, 1, 2, 3].map(|index| {
+        let dc = models[index].evaluate(0.0);
+        sipi_types::Complex64::try_new(dc.re, 0.0)
+            .expect("de-delayed DC value of finite measurements stays finite")
+    });
+    let dc = sipi_channel::TwoPortS {
+        s11: values[0],
+        s12: values[1],
+        s21: values[2],
+        s22: values[3],
+    };
+    Ok((dc, records, values, StageDcModelV1 { models }))
+}
+
 /// Complex linear interpolation of a measured stage onto the simulation grid.
 ///
 /// Linear interpolation in frequency is exact at measured nodes and never
-/// extrapolates above the measured band. Below the measured band the lowest
-/// measured sample is held, using the same documented rule as DC synthesis
-/// (`spectrum_to_discrete_kernel`): a passive interconnect transfer is smooth
-/// near DC, so holding the nearest measured point is the least-assumption
-/// estimate and it is counted in the diagnostics instead of being silent.
+/// extrapolates above the measured band. When the sweep starts above DC, every
+/// grid point from 0 Hz up to the measured band edge is evaluated on the
+/// de-delayed model fitted by [`synthesize_dc_sample`]; none of them holds the
+/// lowest measured sample. Those points are counted separately from the
+/// interpolated ones so the three counters partition the grid.
 /// The residual is estimated against a Catmull-Rom cubic through the same
 /// measured points, which reports how much the resampling actually smooths.
 fn resample_stage_network(
     net: &TwoPortSpectrumV1,
     stage_name: &str,
     simulation_grid: &[SipiHertz],
-) -> Result<(TwoPortSpectrumV1, Value), DirectRunError> {
+) -> Result<
+    (TwoPortSpectrumV1, Value, Option<StageDcSynthesisV1>),
+    StageResampleErrorV1,
+> {
     let measured = net.frequencies();
     let samples = net.samples();
     let first_measured = measured[0].get();
@@ -356,39 +691,60 @@ fn resample_stage_network(
     };
     let tolerance = 1e-9 * last_measured.max(1.0);
     if grid_max > last_measured + tolerance {
-        return Err(invalid(format!(
+        return Err(StageResampleErrorV1::Other(invalid(format!(
             "stage '{stage_name}' measures up to {last_measured} Hz but the simulation grid requests {grid_max} Hz; \
              set frequencyMaxHz at or below the measured band instead of extrapolating beyond the data"
-        )));
+        ))));
     }
 
-    let interpolate = |frequency: f64| -> (sipi_channel::TwoPortS, bool, bool) {
-        // (value, is_exact_measured_node, is_held_below_band)
+    // Below the measured band nothing can be interpolated: f = 0 and the grid
+    // points between 0 and f_min are both extrapolations of the de-delayed
+    // model. Holding the lowest measured sample there is not "the closest data
+    // point" on an electrically long channel — it is a different phasor. On the
+    // real 0.25 m ADS channel, S21(1 GHz) = 0.956 @ -40 deg while the true
+    // S21(0.5 GHz) = 0.963 @ +160 deg, and the hold pushed rx peak-to-peak up by
+    // 28 %.
+    let dc_model = if first_measured > 0.0 {
+        let (sample, records, values, model) = synthesize_dc_sample(stage_name, measured, samples)
+            .map_err(StageResampleErrorV1::DcRefused)?;
+        Some((sample, records, values, model))
+    } else {
+        None
+    };
+    let grid_starts_at_dc = simulation_grid[0].get() == 0.0;
+    let (dc_sample, dc_records, dc_values) = match (&dc_model, grid_starts_at_dc) {
+        (Some((sample, records, values, _)), true) => (Some(*sample), Some(*records), Some(*values)),
+        _ => (None, None, None),
+    };
+    let below_band_model = dc_model.as_ref().map(|(_, _, _, model)| model);
+
+    let interpolate = |frequency: f64| -> (sipi_channel::TwoPortS, GridClassV1) {
         if frequency <= first_measured {
-            return (
-                samples[0],
-                frequency.to_bits() == first_measured.to_bits(),
-                frequency > 0.0,
-            );
+            if frequency.to_bits() == first_measured.to_bits() {
+                // The measured band edge, or a measured f = 0 row: exact.
+                return (samples[0], GridClassV1::Exact);
+            }
+            if let Some(model) = below_band_model {
+                return (model.value_at(frequency), GridClassV1::Extrapolated);
+            }
+            // No measured DC and no model (the grid starts at the band edge):
+            // the lowest measured sample is all the data supports.
+            return (samples[0], GridClassV1::Extrapolated);
         }
         let last_index = measured.len() - 1;
         if frequency >= last_measured {
-            return (samples[last_index], true, false);
+            return (samples[last_index], GridClassV1::Exact);
         }
         let upper = measured.partition_point(|point| point.get() <= frequency);
         let lower = upper - 1;
         if measured[lower].get().to_bits() == frequency.to_bits() {
-            return (samples[lower], true, false);
+            return (samples[lower], GridClassV1::Exact);
         }
         let f0 = measured[lower].get();
         let f1 = measured[upper].get();
         let t = (frequency - f0) / (f1 - f0);
         let lerp = |a: sipi_types::Complex64, b: sipi_types::Complex64| {
-            sipi_types::Complex64::try_new(
-                a.real() + (b.real() - a.real()) * t,
-                a.imaginary() + (b.imaginary() - a.imaginary()) * t,
-            )
-            .expect("linear interpolation of finite measured values stays finite")
+            interpolate_complex(a, b, t)
         };
         let value = sipi_channel::TwoPortS {
             s11: lerp(samples[lower].s11, samples[upper].s11),
@@ -396,7 +752,7 @@ fn resample_stage_network(
             s21: lerp(samples[lower].s21, samples[upper].s21),
             s22: lerp(samples[lower].s22, samples[upper].s22),
         };
-        (value, false, false)
+        (value, GridClassV1::Interpolated)
     };
 
     // Catmull-Rom cubic over the measured nodes, only for the error estimate.
@@ -445,15 +801,17 @@ fn resample_stage_network(
     let mut resampled = Vec::with_capacity(simulation_grid.len());
     let mut exact_points = 0_usize;
     let mut interpolated_points = 0_usize;
-    let mut held_below_band_points = 0_usize;
+    let mut extrapolated_below_band_points = 0_usize;
     let mut max_error = 0.0_f64;
     let mut error_measured = false;
     for &frequency in simulation_grid {
         let f = frequency.get();
-        let (value, exact, held) = interpolate(f);
-        exact_points += usize::from(exact);
-        interpolated_points += usize::from(!exact && !held);
-        held_below_band_points += usize::from(held);
+        let (value, class) = interpolate(f);
+        match class {
+            GridClassV1::Exact => exact_points += 1,
+            GridClassV1::Interpolated => interpolated_points += 1,
+            GridClassV1::Extrapolated => extrapolated_below_band_points += 1,
+        }
         if let Some(reference) = cubic(f) {
             let delta = (value.s21.real() - reference.s21.real())
                 .abs()
@@ -474,6 +832,107 @@ fn resample_stage_network(
     for window in measured.windows(2) {
         max_gap = max_gap.max(window[1].get() - window[0].get());
     }
+    // Linear interpolation walks the chord between two measured samples. On an
+    // electrically long channel the phasor rotates between them and the chord
+    // is shorter than the arc: the interpolated |S21| is attenuated by
+    // cos(dphi/2), which a magnitude-based residual cannot see because the
+    // Catmull-Rom reference follows the same rotating chord. Track the largest
+    // rotation per measured segment so the deficit is visible in meta.json
+    // instead of hiding behind max_abs_error_estimate.
+    let mut max_phase_step_deg = 0.0_f64;
+    let mut worst_phase_frequency_hz = 0.0_f64;
+    for (index, window) in measured.windows(2).enumerate() {
+        let (a, b) = (&samples[index], &samples[index + 1]);
+        let (ax, ay) = (a.s21.real(), a.s21.imaginary());
+        let (bx, by) = (b.s21.real(), b.s21.imaginary());
+        let cross = ax * by - ay * bx;
+        let dot = ax * bx + ay * by;
+        // A 180 deg reversal has dot < 0 and cross == 0; it is still a rotation.
+        if dot > 0.0 || cross != 0.0 {
+            let step = cross.atan2(dot).abs().to_degrees();
+            if step > max_phase_step_deg {
+                max_phase_step_deg = step;
+                worst_phase_frequency_hz = window[0].get();
+            }
+        }
+    }
+    // A rotating phasor interpolated along a chord loses |1 - cos(dphi/2)| of
+    // its magnitude. Above roughly 10 deg per measured step that is >0.4 % of
+    // |S21|, which is the same order as the eye-height agreement this channel
+    // path is held to, so it must not stay buried in a residual estimate.
+    let chord_attenuation_db = if max_phase_step_deg > 0.0 {
+        let half = (max_phase_step_deg.to_radians() / 2.0).cos();
+        if half > 0.0 {
+            20.0 * half.log10()
+        } else {
+            f64::NEG_INFINITY
+        }
+    } else {
+        0.0
+    };
+    let phase_step_warning = if max_phase_step_deg > MAX_PHASE_STEP_DEG {
+        Some(format!(
+            "measured S21 rotates {max_phase_step_deg:.1} deg between adjacent points at {:.4e} Hz; \
+             complex linear interpolation along that chord attenuates |S21| by {:.3} dB \
+             (cos of half the step), which max_abs_error_estimate cannot see. \
+             Supply a denser sweep or a shorter electrical length if that matters.",
+            worst_phase_frequency_hz, -chord_attenuation_db
+        ))
+    } else {
+        None
+    };
+    // Phase aliasing is a different failure from chord attenuation and a worse
+    // one. `max_phase_step_deg` above is the principal value of the rotation,
+    // so it saturates just below 180 deg and can never reveal an alias: the
+    // real 0.5 GHz decimation of the ADS channel rotates -200 deg per point and
+    // reports 160. The only record of the alias is the DC fit's counter, which
+    // knows how many steps had to be folded down a full turn to stay causal.
+    // Every accepted aliased sweep must say out loud that its delay — and with
+    // it the sign of the synthesized DC gain — was decoded, not measured.
+    let aliased_phase_steps = below_band_model
+        .map(|model| {
+            model
+                .models
+                .iter()
+                .map(|model| model.aliased_steps)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let phase_alias_warning = if aliased_phase_steps > 0 {
+        Some(format!(
+            "{aliased_phase_steps} phase step(s) of the DC fit exceed 180 deg and were decoded onto \
+             the causal branch: the folded rotation reports {max_phase_step_deg:.1} deg, so the \
+             measurement itself cannot say whether the step was -200 deg or +160 deg. The \
+             unwrapped group delay and the sign of the synthesized DC gain rest on the assumption \
+             that the network is passive. A sweep dense enough to keep every step below 180 deg \
+             would remove the ambiguity; where the causal branch produces an impossible fit the \
+             run is refused instead (see dc_magnitude_extrapolation)."
+        ))
+    } else {
+        None
+    };
+    // The three counters must partition the grid: a point is measured exactly,
+    // interpolated inside the measured band, or extrapolated below it. The
+    // previous code counted the synthesized f = 0 bin as "interpolated" on top
+    // of the real interpolation, so the three summed to simulation_points + 1.
+    debug_assert_eq!(
+        exact_points + interpolated_points + extrapolated_below_band_points,
+        simulation_grid.len()
+    );
+    let below_band_warning = if extrapolated_below_band_points > 0 {
+        Some(format!(
+            "{extrapolated_below_band_points} grid point(s) below the measured band edge \
+             {first_measured:.4e} Hz were extrapolated from the de-delayed DC model, not \
+             held. A zero-order hold there drops a different phasor into the grid: on the \
+             real 0.25 m ADS channel the 0.5 GHz hold point (S21(1 GHz) = 0.956 @ -40 deg \
+             standing in for S21(0.5 GHz) = 0.963 @ +160 deg) moved rx peak-to-peak by \
+             28 to 36 % depending on the pattern. Treat these points as extrapolation, \
+             not measurement."
+        ))
+    } else {
+        None
+    };
     let diagnostic = json!({
         "method": "linear_complex_in_frequency",
         "measured_points": measured.len(),
@@ -482,12 +941,35 @@ fn resample_stage_network(
         "simulation_points": simulation_grid.len(),
         "exact_points": exact_points,
         "interpolated_points": interpolated_points,
-        "held_below_band_points": held_below_band_points,
-        "held_below_band_rule": "lowest measured sample is held below the measured band",
+        "held_below_band_points": extrapolated_below_band_points,
+        "below_band_points": extrapolated_below_band_points,
+        "grid_partition_rule": "exact_points + interpolated_points + held_below_band_points == simulation_points",
+        "held_below_band_rule": if below_band_model.is_some() {
+            "below the measured band the de-delayed DC model |S(f)| exp(j(phi_0 - 360*tau*f)) is evaluated, not the lowest measured sample"
+        } else {
+            "lowest measured sample is held below the measured band (no de-delayed model could be fitted)"
+        },
+        "held_below_band_warning": below_band_warning,
         "max_measured_gap_hz": max_gap,
         "max_measured_gap_bins": if grid_step > 0.0 { Some(max_gap / grid_step) } else { None },
+        "max_phase_step_deg": max_phase_step_deg,
+        "max_phase_step_frequency_hz": worst_phase_frequency_hz,
+        "max_phase_step_threshold_deg": MAX_PHASE_STEP_DEG,
+        "chord_attenuation_estimate_db": -chord_attenuation_db,
+        "chord_attenuation_warning": phase_step_warning,
+        "phase_alias_threshold_deg": 180.0,
+        "phase_alias_warning": phase_alias_warning,
         "max_abs_error_estimate": if error_measured { Some(max_error) } else { None },
         "error_estimate_method": "max |linear - catmull_rom| over grid points",
+        "max_abs_error_estimate_scope": "linear-vs-cubic through the same measured nodes; \
+            a cubic follows the same rotating chord, so this does NOT bound the \
+            chord-vs-arc magnitude deficit — compare max_phase_step_deg for that",
+        "dc_bin_synthesized": dc_sample.is_some(),
+        "dc_bin_rule": if dc_sample.is_some() {
+            "linear delay ramp phi_0 - 360*tau*f fitted on the lowest measured points and removed; |S(0)| extrapolated linearly; the real part of |S(0)| exp(j*phi_0) written into the bin"
+        } else {
+            "measured f = 0 sample used as-is"
+        },
     });
     let network = TwoPortSpectrumV1::try_new(
         stage_name,
@@ -495,8 +977,79 @@ fn resample_stage_network(
         simulation_grid.to_vec(),
         resampled,
     )
-    .map_err(|e| invalid(format!("resampling stage '{stage_name}' failed: {e}")))?;
-    Ok((network, diagnostic))
+    .map_err(|e| StageResampleErrorV1::Other(invalid(format!("resampling stage '{stage_name}' failed: {e}"))))?;
+    let dc_record = match (dc_records, dc_values) {
+        (Some(parameters), Some(values)) => StageDcSynthesisV1 {
+            synthesized: true,
+            source_frequency_hz: first_measured,
+            parameters,
+            values,
+        },
+        _ => {
+            // The file carries a measured f = 0 row; report the values as they
+            // stand so the record is complete for both cases. When the sweep
+            // starts above DC but the simulation grid does not reach 0 Hz, the
+            // de-delayed fit is still what the grid points below the band use,
+            // so its parameters are the honest record even though no f = 0 bin
+            // was written.
+            match dc_model {
+                Some((_, parameters, values, _)) => StageDcSynthesisV1 {
+                    synthesized: false,
+                    source_frequency_hz: first_measured,
+                    parameters,
+                    values,
+                },
+                None => {
+                    let as_measured = |value: sipi_types::Complex64| {
+                        sipi_channel::DcMagnitudeExtrapolationV1 {
+                            method: sipi_channel::DcSynthesisMethodV1::Measured,
+                            points_used: 0,
+                            value: value.real().hypot(value.imaginary()),
+                            phase_fit_deg: value.imaginary().atan2(value.real()).to_degrees(),
+                            group_delay_s: 0.0,
+                            points_used_phase: 0,
+                            aliased_steps: 0,
+                            largest_phase_step_deg: 0.0,
+                        }
+                    };
+                    StageDcSynthesisV1 {
+                        synthesized: false,
+                        source_frequency_hz: 0.0,
+                        parameters: [
+                            as_measured(samples[0].s11),
+                            as_measured(samples[0].s12),
+                            as_measured(samples[0].s21),
+                            as_measured(samples[0].s22),
+                        ],
+                        values: [samples[0].s11, samples[0].s12, samples[0].s21, samples[0].s22],
+                    }
+                }
+            }
+        }
+    };
+    Ok((network, diagnostic, Some(dc_record)))
+}
+
+fn dc_parameter_json(
+    record: sipi_channel::DcMagnitudeExtrapolationV1,
+    value: sipi_types::Complex64,
+) -> Value {
+    json!({
+        "method": record.method.as_str(),
+        "points_used": record.points_used,
+        "magnitude": record.value,
+        "value_re": value.real(),
+        "value_im": value.imaginary(),
+        "phase_fit_deg": record.phase_fit_deg,
+        "group_delay_s": record.group_delay_s,
+        "points_used_phase": record.points_used_phase,
+        // Non-zero `aliased_steps` means the measured step exceeded 180 deg and
+        // only the causality assumption decided which way the phase went. The
+        // fit above is accepted only when it stayed inside the physical
+        // envelope; these two fields say how close to the edge it was.
+        "aliased_steps": record.aliased_steps,
+        "largest_phase_step_deg": record.largest_phase_step_deg,
+    })
 }
 
 /// One stage of the assembled cascade plus its `meta.json` diagnostics.
@@ -514,6 +1067,9 @@ struct AssembledStageV1 {
 struct DcCoverageV1 {
     measured: bool,
     source_frequency_hz: f64,
+    /// Per file stage, how each S parameter's f = 0 bin was obtained. Empty
+    /// entries are analytic stages, which are evaluated at 0 Hz exactly.
+    stage_records: Vec<Option<StageDcSynthesisV1>>,
 }
 
 /// Build every stage on one common frequency grid.
@@ -527,11 +1083,11 @@ fn assemble_stages(
     ref_z: SipiOhms,
     df: f64,
     requested_last_bin: usize,
-) -> Result<(Vec<SipiHertz>, Vec<AssembledStageV1>, DcCoverageV1), DirectRunError> {
+) -> Result<(Vec<SipiHertz>, Vec<AssembledStageV1>, DcCoverageV1), StageResampleErrorV1> {
     let mut loaded: Vec<Option<(TwoPortSpectrumV1, String)>> = Vec::with_capacity(specs.len());
     for spec in specs {
         loaded.push(if is_file_stage(spec) {
-            Some(load_touchstone_stage(spec, base_dir)?)
+            Some(load_touchstone_stage(spec, base_dir).map_err(StageResampleErrorV1::Other)?)
         } else {
             None
         });
@@ -547,19 +1103,9 @@ fn assemble_stages(
         let first = net.frequencies()[0].get();
         measured_min_hz = Some(measured_min_hz.map_or(first, |current: f64| current.max(first)));
     }
-    // A grid point below every measured file band has no measured DC: the
-    // lowest measured sample is held there, which is a synthesis and must be
+    // A grid point below every measured file band has no measured DC: its
+    // magnitude is extrapolated to f = 0, which is a synthesis and must be
     // reported as such.
-    let dc_coverage = match measured_min_hz {
-        Some(first) if first > 0.0 => DcCoverageV1 {
-            measured: false,
-            source_frequency_hz: first,
-        },
-        _ => DcCoverageV1 {
-            measured: true,
-            source_frequency_hz: 0.0,
-        },
-    };
     let mut last_bin = if df > 0.0 {
         (effective_max_hz / df + 1e-9).floor() as usize
     } else {
@@ -567,19 +1113,22 @@ fn assemble_stages(
     };
     last_bin = last_bin.min(requested_last_bin);
     if last_bin == 0 {
-        return Err(invalid(
+        return Err(StageResampleErrorV1::Other(invalid(
             "the measured Touchstone band is narrower than one frequency step; lower frequencyStepHz or supply a wider sweep",
-        ));
+        )));
     }
     let simulation_grid = (0..=last_bin)
         .map(|i| SipiHertz::try_new(i as f64 * df).expect("finite grid point"))
         .collect::<Vec<_>>();
 
     let mut stages = Vec::with_capacity(specs.len());
+    let mut stage_records = Vec::with_capacity(specs.len());
     for (spec, entry) in specs.iter().zip(loaded) {
         match entry {
             Some((net, effective_map)) => {
-                let (network, resampling) = resample_stage_network(&net, &spec.name, &simulation_grid)?;
+                let (network, resampling, dc_record) =
+                    resample_stage_network(&net, &spec.name, &simulation_grid)?;
+                stage_records.push(dc_record);
                 stages.push(AssembledStageV1 {
                     diagnostic: json!({
                         "name": spec.name,
@@ -603,7 +1152,9 @@ fn assemble_stages(
                 });
             }
             None => {
-                let network = build_analytic_stage(spec, ref_z, &simulation_grid)?;
+                let network = build_analytic_stage(spec, ref_z, &simulation_grid)
+                .map_err(StageResampleErrorV1::Other)?;
+                stage_records.push(None);
                 stages.push(AssembledStageV1 {
                     diagnostic: json!({
                         "name": spec.name,
@@ -616,6 +1167,18 @@ fn assemble_stages(
             }
         }
     }
+    let dc_coverage = match measured_min_hz {
+        Some(first) if first > 0.0 => DcCoverageV1 {
+            measured: false,
+            source_frequency_hz: first,
+            stage_records,
+        },
+        _ => DcCoverageV1 {
+            measured: true,
+            source_frequency_hz: 0.0,
+            stage_records,
+        },
+    };
     Ok((simulation_grid, stages, dc_coverage))
 }
 
@@ -658,7 +1221,7 @@ fn resolve_aggressor_channel(
             length_m: None,
         };
         let (net, _) = load_touchstone_stage(&stage, base_dir)?;
-        let (network, _) = resample_stage_network(&net, &agg.name, simulation_grid)?;
+        let (network, _, _) = resample_stage_network(&net, &agg.name, simulation_grid)?;
         Ok(network)
     } else {
         let tau = agg.delay_seconds.unwrap_or(50.0e-12);
@@ -760,8 +1323,10 @@ pub fn resolve_touchstone_channel_response(
     }
 
     let specs = stage_specs(&config)?;
+    // This entry point has no output directory, so a refused DC bin cannot be
+    // recorded: it becomes an ordinary error and the caller sees no artifacts.
     let (_simulation_grid, stages, _dc_coverage) =
-        assemble_stages(&specs, base_dir, ref_z, df, last_bin)?;
+        assemble_stages(&specs, base_dir, ref_z, df, last_bin).map_err(DirectRunError::from)?;
     let stage_networks = stages
         .into_iter()
         .map(|stage| stage.network)
@@ -882,8 +1447,18 @@ pub fn run_channel_touchstone_network_json(
     // File stages are resampled explicitly onto the simulation grid; the grid is
     // truncated to the narrowest measured band instead of extrapolating.
     let specs = stage_specs(&config)?;
+    // A refused DC bin is not an ordinary input error: the run must stop before
+    // any waveform is produced, and `meta.json` must say what was refused. The
+    // output directory exists already (the CLI claimed it before this route),
+    // so the refusal record can be written there.
     let (simulation_grid, assembled, dc_coverage) =
-        assemble_stages(&specs, base_dir, ref_z, df, last_bin)?;
+        match assemble_stages(&specs, base_dir, ref_z, df, last_bin) {
+            Ok(assembled) => assembled,
+            Err(StageResampleErrorV1::DcRefused(refusal)) => {
+                return Err(refuse_dc_synthesis(output_dir, &refusal));
+            }
+            Err(StageResampleErrorV1::Other(error)) => return Err(error),
+        };
     let stage_diagnostics = assembled
         .iter()
         .map(|stage| stage.diagnostic.clone())
@@ -1092,7 +1667,7 @@ pub fn run_channel_touchstone_network_json(
         }
     }
 
-    let stage_metadata = stage_diagnostics;
+    let stage_metadata = stage_diagnostics.clone();
     let dfe_invariance_diagnostic = if let Some(dfe_cfg) = &input.rx.dfe {
         if let Some(end_ui) = dfe_cfg.training_end_ui {
             if let (Some(weights_flat), Some(clock_times)) = (
@@ -1131,6 +1706,16 @@ pub fn run_channel_touchstone_network_json(
     };
 
 
+    // S21 at f = 0 of the assembled network, read back from the grid the
+    // kernel consumed, so `dc_magnitude_extrapolation.value` is the number the
+    // impulse response has to sum to (for matched terminations). Signed: a DC
+    // gain that came out negative is exactly the defect this records.
+    let cascaded_s21_dc = cascaded_network
+        .samples()
+        .first()
+        .map(|sample| sample.s21.real())
+        .unwrap_or(f64::NAN);
+
     let diagnostics_json = json!({
         "touchstone_network": {
             "policy": TOUCHSTONE_CHANNEL_POLICY_V1,
@@ -1143,19 +1728,97 @@ pub fn run_channel_touchstone_network_json(
                 // `has_dc` is a property of the simulation grid (it always starts
                 // at 0 Hz). `dc_synthesized` is the honest statement about the
                 // data: true when no measured file point sits at f = 0, so the
-                // 0 Hz bin is the lowest measured sample held there.
+                // 0 Hz bin was extrapolated from the lowest measured magnitudes
+                // after the fitted linear delay was removed (see
+                // `dc_magnitude_extrapolation`).
                 "has_dc": grid_diag.has_dc,
-                "dc_measured": dc_coverage.measured && !kernel_metrics.dc_synthesized,
-                "dc_synthesized": !dc_coverage.measured || kernel_metrics.dc_synthesized,
-                "dc_source_frequency_hz": if dc_coverage.measured {
-                    kernel_metrics.dc_source_frequency_hz
-                } else {
-                    dc_coverage.source_frequency_hz
-                },
-                "dc_method": if dc_coverage.measured && !kernel_metrics.dc_synthesized {
+                "dc_measured": dc_coverage.measured,
+                "dc_synthesized": !dc_coverage.measured,
+                "dc_source_frequency_hz": dc_coverage.source_frequency_hz,
+                // `dc_method` keeps its historical label so existing readers do
+                // not break; `dc_magnitude_extrapolation` below states exactly
+                // what was done and lets the value be recomputed.
+                "dc_method": if dc_coverage.measured {
                     "measured_f=0"
                 } else {
                     "lowest_measured_frequency_held_at_dc"
+                },
+                "dc_magnitude_extrapolation": {
+                    "method": if dc_coverage.measured {
+                        sipi_channel::DcSynthesisMethodV1::Measured.as_str()
+                    } else {
+                        // The label above is historical; this is what actually
+                        // happened: the linear delay ramp was fitted and
+                        // removed before the magnitude was extrapolated.
+                        "linear_phase_deembedded_extrapolation"
+                    },
+                    // The kernel sees the assembled grid, which already carries
+                    // the synthesized f = 0 bin; the points actually used are
+                    // recorded per stage below.
+                    "points_used": dc_coverage
+                        .stage_records
+                        .iter()
+                        .flatten()
+                        .map(|record| record.parameters.iter().map(|p| p.points_used).max().unwrap_or(0))
+                        .max()
+                        .unwrap_or(kernel_metrics.dc_magnitude.points_used),
+                    "points_used_phase": dc_coverage
+                        .stage_records
+                        .iter()
+                        .flatten()
+                        .map(|record| record.parameters.iter().map(|p| p.points_used_phase).max().unwrap_or(0))
+                        .max()
+                        .unwrap_or(kernel_metrics.dc_magnitude.points_used_phase),
+                    // |S21(0)| of the cascaded network — the quantity the
+                    // impulse response must sum to when the source and load
+                    // are matched. Recomputed from the per-stage S values below.
+                    "value": cascaded_s21_dc,
+                    // The DC limit is real, so the phase written into the bin is
+                    // zero. What the delay de-embedding recovered is phi_0 of
+                    // the fitted ramp; a lossless line gives phi_0 = 0.
+                    "phase_deg": 0.0,
+                    "phase_fit_deg": dc_coverage
+                        .stage_records
+                        .iter()
+                        .flatten()
+                        .map(|record| record.parameters[2].phase_fit_deg)
+                        .next()
+                        .unwrap_or(kernel_metrics.dc_magnitude.phase_fit_deg),
+                    "group_delay_s": dc_coverage
+                        .stage_records
+                        .iter()
+                        .flatten()
+                        .map(|record| record.parameters[2].group_delay_s)
+                        .next()
+                        .unwrap_or(kernel_metrics.dc_magnitude.group_delay_s),
+                    // |H(0)| actually written into the kernel's DC bin, i.e.
+                    // after the source and load terminations.
+                    "loaded_transfer_value": kernel_metrics.dc_magnitude.value,
+                    "source_frequency_hz": dc_coverage.source_frequency_hz,
+                    "points_used_rule": format!(
+                        "linear least squares through |S| at the lowest {n} measured frequencies, evaluated at f = 0; \
+                         linear phase phi(f) = phi_0 - 360*tau*f fitted on the lowest {p} measured points and removed first",
+                        n = sipi_channel::DC_EXTRAPOLATION_POINT_LIMIT,
+                        p = sipi_channel::DC_PHASE_POINT_LIMIT
+                    ),
+                    "stages": dc_coverage.stage_records.iter().zip(&stage_diagnostics).map(|(record, stage)| {
+                        match record {
+                            Some(record) => json!({
+                                "name": stage["name"],
+                                "synthesized": record.synthesized,
+                                "source_frequency_hz": record.source_frequency_hz,
+                                "s11": dc_parameter_json(record.parameters[0], record.values[0]),
+                                "s12": dc_parameter_json(record.parameters[1], record.values[1]),
+                                "s21": dc_parameter_json(record.parameters[2], record.values[2]),
+                                "s22": dc_parameter_json(record.parameters[3], record.values[3]),
+                            }),
+                            None => json!({
+                                "name": stage["name"],
+                                "synthesized": false,
+                                "reason": "analytic stage evaluated at f = 0 exactly",
+                            }),
+                        }
+                    }).collect::<Vec<_>>(),
                 },
                 "min_frequency_hz": grid_diag.min_frequency_hz,
                 "max_frequency_hz": grid_diag.max_frequency_hz,

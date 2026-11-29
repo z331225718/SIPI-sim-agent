@@ -50,6 +50,88 @@ pub enum CascadeError {
     InvalidNyquistGrid,
     FftLengthOverflow,
     InverseImaginaryResidue,
+    /// The fitted phase ramp is not the ramp of a passive network, so the DC
+    /// limit it implies cannot be trusted. Folding a measured phase step into
+    /// the principal interval is ambiguous once the step exceeds 180 deg; the
+    /// causal branch resolves the ambiguity only while the fit stays inside the
+    /// physical envelope. Beyond it, the sign of `cos(phi_0)` is a coin flip and
+    /// writing either answer into the DC bin silently scales the whole channel
+    /// by -1. Callers must refuse the run instead of synthesizing.
+    NonCausalDcPhaseFit {
+        /// Fitted group delay, in seconds. Negative for a non-causal ramp.
+        group_delay_s_bits: u64,
+        /// Fitted phase intercept `phi_0`, in degrees.
+        phase_fit_deg_bits: u64,
+        /// Upper bound the fitted delay was compared against, in seconds.
+        bound_s_bits: u64,
+        /// Measured frequency step of the fit, in hertz. Zero when unknown.
+        step_hz_bits: u64,
+        /// Lowest measured frequency of the fit window, in hertz.
+        first_hz_bits: u64,
+        /// Which of the checks failed.
+        reason: DcPhaseFitRejectionV1,
+    },
+}
+
+/// Why a fitted DC phase ramp was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DcPhaseFitRejectionV1 {
+    /// `tau < 0`: the phase rises with frequency, which a passive network
+    /// cannot do. Either the measurement is active or the sweep is aliased.
+    NegativeGroupDelay,
+    /// `tau` exceeds one whole turn per measured step (`tau > 1/df`). The
+    /// sweep cannot express a delay that long, so the unwrap has no way to
+    /// recover it: any answer would be a guess. This is a property of the
+    /// measurement grid, not of the channel — a long cable measured with a
+    /// coarse step lands here — so the message says which step would suffice.
+    GroupDelayBeyondBound,
+    /// The fitted DC gain of a **transmission** parameter came out negative
+    /// with a magnitude that matters **on a sweep whose phase had to be
+    /// unfolded** (`aliased_steps > 0`). There a negative `cos(phi_0)` is the
+    /// signature of whole turns lost between adjacent measured points: `phi_0`
+    /// picked up `360 * m * f_min / df`.
+    ///
+    /// A negative DC transmission is not wrong by itself — a differential pair
+    /// crossed in a connector, a reversed transformer or a swapped pin pair
+    /// all give `S21(0) = -1`. On a sweep that never exceeded 180 deg per
+    /// measured step the unwrap is unambiguous, so the sign is measured rather
+    /// than decoded and a polarity inversion is accepted and written as -1.
+    /// Reflection parameters are exempt everywhere: a reflection coefficient
+    /// may be negative at DC and its sign is set by the impedance mismatch.
+    NegativeTransmissionDcGain,
+}
+
+impl DcPhaseFitRejectionV1 {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NegativeGroupDelay => "negative_group_delay",
+            Self::GroupDelayBeyondBound => "group_delay_beyond_bound",
+            Self::NegativeTransmissionDcGain => "negative_transmission_dc_gain",
+        }
+    }
+}
+
+/// What the fitted parameter means physically, which decides how much of the
+/// phase fit can be checked against a prior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DcParameterRoleV1 {
+    /// S11 / S22: the sign of a reflection coefficient at DC is set by the
+    /// impedance mismatch and carries no information, so only the delay itself
+    /// is checked.
+    Reflection,
+    /// S21 / S12 and any loaded voltage transfer: a passive through path has a
+    /// positive real DC transmission coefficient, so a negative one is a sign
+    /// that the unwrap lost a whole turn.
+    Transmission,
+}
+
+impl DcParameterRoleV1 {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reflection => "reflection",
+            Self::Transmission => "transmission",
+        }
+    }
 }
 
 impl fmt::Display for CascadeError {
@@ -115,6 +197,58 @@ impl fmt::Display for CascadeError {
                 f,
                 "network cascade error: inverse transform left a non-negligible imaginary residue"
             ),
+            Self::NonCausalDcPhaseFit {
+                group_delay_s_bits,
+                phase_fit_deg_bits,
+                bound_s_bits,
+                step_hz_bits,
+                first_hz_bits,
+                reason,
+            } => {
+                let group_delay = f64::from_bits(*group_delay_s_bits);
+                let phase_fit = f64::from_bits(*phase_fit_deg_bits);
+                let bound = f64::from_bits(*bound_s_bits);
+                let step_hz = f64::from_bits(*step_hz_bits);
+                let first_hz = f64::from_bits(*first_hz_bits);
+                write!(
+                    f,
+                    "network cascade error: the fitted DC phase ramp is not a passive ramp ({}); \
+                     group_delay = {} s, phi_0 = {} deg, bound = {} s",
+                    reason.as_str(),
+                    group_delay,
+                    phase_fit,
+                    bound,
+                )?;
+                match reason {
+                    DcPhaseFitRejectionV1::GroupDelayBeyondBound => write!(
+                        f,
+                        " — the measured step of {step_hz} Hz allows at most one turn ({} ns) of \
+                         delay per point, and this sweep cannot resolve a {} ns channel: the grid \
+                         is too coarse for the delay, not the channel at fault. Supply a frequency \
+                         step below {} Hz (or a measured f = 0 row)",
+                        bound * 1e9,
+                        group_delay * 1e9,
+                        if group_delay > 0.0 { 1.0 / group_delay } else { 0.0 },
+                    ),
+                    DcPhaseFitRejectionV1::NegativeGroupDelay => write!(
+                        f,
+                        " — the phase advances with frequency, which no passive network does; \
+                         supply a denser sweep or a measured f = 0 row"
+                    ),
+                    DcPhaseFitRejectionV1::NegativeTransmissionDcGain => write!(
+                        f,
+                        " — this through path fitted a negative DC gain, and with its lowest \
+                         measured point at {first_hz} Hz ({} times the {step_hz} Hz step) the sweep \
+                         cannot tell that apart from a longer delay with a positive DC gain: each \
+                         whole turn moves phi_0 by 360 deg times that ratio, which flips the sign. \
+                         A polarity inversion is physical and is accepted whenever the sign is \
+                         invariant over those turns — i.e. when the lowest point is a whole \
+                         multiple of the step — so the remedy is a measured f = 0 row, or a grid \
+                         whose lowest point is a whole multiple of its own step",
+                        if step_hz > 0.0 { first_hz / step_hz } else { 0.0 },
+                    ),
+                }
+            }
         }
     }
 }
@@ -650,6 +784,599 @@ pub fn calculate_loaded_voltage_transfer(
     Ok(transfer)
 }
 
+/// Number of lowest measured points the DC magnitude extrapolation may use.
+///
+/// Two points are enough to define a line; the third makes the fit a
+/// least-squares line instead of an exact interpolation of one noisy pair, but
+/// the window stays short so the local curvature above the sweep start does not
+/// dominate the extrapolated intercept.
+pub const DC_EXTRAPOLATION_POINT_LIMIT: usize = 3;
+
+/// Number of lowest measured points the DC phase (group-delay) fit may use.
+///
+/// Three points pin a line through the unwrapped phase without reaching far
+/// enough up the sweep for a dispersive line to bend it.
+pub const DC_PHASE_POINT_LIMIT: usize = 3;
+
+/// How the f = 0 value of a sampled spectrum was obtained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DcSynthesisMethodV1 {
+    /// The grid carried a measured f = 0 sample; nothing was synthesized.
+    Measured,
+    /// No measured f = 0 sample: `|X(0)|` was extrapolated linearly from the
+    /// lowest measured magnitudes and the phase was set to zero. This is the
+    /// magnitude half of the problem only; prefer
+    /// [`DcSynthesisMethodV1::LinearPhaseDeembedded`] when phases are available.
+    MagnitudeLinearExtrapolation,
+    /// No measured f = 0 sample: the linear phase `-2*pi*f*tau + phi_0` was
+    /// fitted on the lowest measured points and removed, `|X(0)|` was
+    /// extrapolated linearly, and the DC value is `|X(0)| * exp(j*phi_0)`.
+    /// A lossless line has `phi_0 = 0`, so the sign comes out of the physics
+    /// instead of out of a rotation that has nothing to do with DC.
+    LinearPhaseDeembedded,
+    /// The local slope extrapolates to a non-positive DC magnitude (a notch
+    /// sits just above the sweep start), so the lowest measured magnitude was
+    /// held at DC instead of inventing a value the data cannot support.
+    LowestMeasuredMagnitudeHeld,
+}
+
+impl DcSynthesisMethodV1 {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured_f=0",
+            Self::MagnitudeLinearExtrapolation => "linear_magnitude_extrapolation",
+            Self::LinearPhaseDeembedded => "linear_phase_deembedded_extrapolation",
+            Self::LowestMeasuredMagnitudeHeld => "lowest_measured_magnitude_held_at_dc",
+        }
+    }
+}
+
+/// Record of how a DC bin was obtained, detailed enough to be recomputed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DcMagnitudeExtrapolationV1 {
+    pub method: DcSynthesisMethodV1,
+    /// Measured magnitude points the magnitude fit used (0 when measured).
+    pub points_used: usize,
+    /// `|X(0)|` — the extrapolated magnitude, before any phase is applied.
+    pub value: f64,
+    /// `phi_0` of the fitted linear phase `phi(f) = phi_0 - 360*tau*f`, in
+    /// degrees. Zero when no phase fit was made.
+    pub phase_fit_deg: f64,
+    /// `tau` of that fit, in seconds. Zero when no phase fit was made.
+    pub group_delay_s: f64,
+    /// Measured points the phase fit used (0 when no phase fit was made).
+    pub points_used_phase: usize,
+    /// Measured phase steps that had to be folded down a full turn to stay
+    /// causal. Non-zero means the sweep is aliased: the true step exceeds
+    /// 180 deg, so only the causality assumption says which way it went.
+    pub aliased_steps: usize,
+    /// Largest |phase step| between adjacent fit points, in degrees, measured
+    /// after unwrapping. Above 180 deg the measurement itself is ambiguous.
+    pub largest_phase_step_deg: f64,
+}
+
+/// Linear de-delayed model of one S parameter near DC.
+///
+/// `X(f) = (a + b*f) * exp(j * (phi_0 - 360*tau*f))`. The magnitude is linear
+/// in frequency and the phase is the linear delay ramp that dominates any
+/// electrically long interconnect. Evaluating it at `f = 0` gives the DC
+/// limit; evaluating it below the measured band replaces a zero-order hold
+/// that would otherwise drop an entirely different phasor into the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DcLinearModelV1 {
+    pub magnitude_intercept: f64,
+    pub magnitude_slope_per_hz: f64,
+    pub phase_intercept_deg: f64,
+    pub group_delay_s: f64,
+    pub magnitude_points: usize,
+    pub phase_points: usize,
+    /// See [`DcMagnitudeExtrapolationV1::aliased_steps`].
+    pub aliased_steps: usize,
+    /// See [`DcMagnitudeExtrapolationV1::largest_phase_step_deg`].
+    pub largest_phase_step_deg: f64,
+}
+
+impl DcLinearModelV1 {
+    pub fn magnitude_at(&self, frequency_hz: f64) -> f64 {
+        self.magnitude_intercept + self.magnitude_slope_per_hz * frequency_hz
+    }
+
+    pub fn phase_deg_at(&self, frequency_hz: f64) -> f64 {
+        self.phase_intercept_deg - 360.0 * self.group_delay_s * frequency_hz
+    }
+
+    /// Complex value of the model at `frequency_hz`.
+    pub fn evaluate(&self, frequency_hz: f64) -> Complex<f64> {
+        let magnitude = self.magnitude_at(frequency_hz);
+        let phase = self.phase_deg_at(frequency_hz).to_radians();
+        Complex::new(magnitude * phase.cos(), magnitude * phase.sin())
+    }
+}
+
+/// Least-squares line through `|X|` against `f / f0`.
+///
+/// Returns `(intercept, slope_per_hz, points)`. Normalising by the lowest
+/// measured frequency keeps the 2x2 normal equations well conditioned when the
+/// first step is a small fraction of `f0`.
+fn fit_magnitude_line(
+    frequencies: &[Hertz],
+    magnitudes: &[f64],
+) -> Option<(f64, f64, usize)> {
+    let count = frequencies.len().min(DC_EXTRAPOLATION_POINT_LIMIT);
+    if count < 2 {
+        return None;
+    }
+    let f0 = frequencies[0].get();
+    let n = count as f64;
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for index in 0..count {
+        let x = frequencies[index].get() / f0;
+        let y = magnitudes[index];
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let denominator = n * sxx - sx * sx;
+    // Scale the degeneracy test by the magnitude of the normal-equation terms:
+    // `n*sxx` is O(n) and an absolute epsilon would never fire.
+    if denominator.abs() <= 1e-12 * (n * sxx).max(1.0) {
+        return None;
+    }
+    let intercept = (sy * sxx - sx * sxy) / denominator;
+    // Slope in per-hertz units, recovered from the f/f0 normalisation.
+    let slope = ((n * sxy - sx * sy) / denominator) / f0;
+    if !intercept.is_finite() || !slope.is_finite() {
+        return None;
+    }
+    Some((intercept, slope, count))
+}
+
+/// Unwrap a phase sequence along the **causal** branch.
+///
+/// A passive network has a non-negative group delay, so `phi(f) = phi_0 -
+/// 360*tau*f` must not increase with frequency: every measured step belongs to
+/// `(-360 deg, 0]`. Folding to the principal interval `(-180, 180]` alone picks
+/// the wrong member of that interval whenever a measured step exceeds 180 deg,
+/// which is ordinary on a coarse sweep of an electrically long channel: a true
+/// -200 deg step folds to +160 deg, the fit then carries a `+360/df` slope bias
+/// and a `-360*f_min/df` intercept bias, and once the intercept wraps to
+/// +/-180 deg the synthesized DC gain comes out with the wrong sign.
+///
+/// The two steps are therefore applied in order: fold into `(-180, 180]`, then
+/// move a positive residual down by a full turn. A step that is genuinely
+/// positive (an active or non-causal measurement) is indistinguishable from
+/// this aliased branch here; `fit_linear_phase` rejects a fit whose implied
+/// delay exceeds what the measured step can resolve, instead of guessing.
+fn unwrap_phase_deg(phases: &[f64]) -> Vec<f64> {
+    let mut unwrapped = Vec::with_capacity(phases.len());
+    for &phase in phases {
+        match unwrapped.last() {
+            None => unwrapped.push(phase),
+            Some(&previous) => {
+                let mut delta = phase - previous;
+                while delta > 180.0 {
+                    delta -= 360.0;
+                }
+                while delta <= -180.0 {
+                    delta += 360.0;
+                }
+                // Causal branch: a delay ramp can only fall with frequency.
+                // `delta` is now in (-180, 180]; a positive value is the
+                // aliased image of a step in (-360, -180).
+                if delta > 0.0 {
+                    delta -= 360.0;
+                }
+                unwrapped.push(previous + delta);
+            }
+        }
+    }
+    unwrapped
+}
+
+/// Result of the linear phase fit, including how many measured steps had to
+/// be moved to the causal branch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PhaseFitV1 {
+    phase_intercept_deg: f64,
+    group_delay_s: f64,
+    points_used: usize,
+    /// Lowest frequency of the fit window, in hertz. Together with the measured
+    /// step it defines the whole-turn lattice the intercept is ambiguous over.
+    first_frequency_hz: f64,
+    /// Measured steps whose principal value was positive and therefore had to
+    /// be folded down a full turn to stay causal. Non-zero means the sweep is
+    /// aliased: the step exceeds 180 deg and only the causality assumption says
+    /// which way it went.
+    aliased_steps: usize,
+    /// Largest |step| after unwrapping, in degrees. A value above 180 deg is
+    /// the direct signature of an aliased measurement.
+    largest_step_deg: f64,
+}
+
+/// How far the fitted DC transmission coefficient may lean negative before the
+/// fit is refused, expressed as `|cos(phi_0)|`.
+///
+/// A through path that is positive at DC has `cos(phi_0) > 0`. Between `0` and
+/// `-0.05` the extrapolated DC value is within 5 % of zero, so its sign moves
+/// the result by less than the extrapolation error itself and the fit is
+/// accepted either way; beyond that the sign is a real statement.
+const DC_TRANSMISSION_SIGN_TOLERANCE: f64 = 0.05;
+
+/// Whether the sign of `cos(phi_0)` survives every whole-turn ambiguity the
+/// sweep admits.
+///
+/// A phase fit through `n` measured points leaves whole turns undetermined:
+/// adding `m` turns to every measured step shifts the intercept by
+/// `-360 * m * f_min / step`, which fits the same measured phases exactly. When
+/// `f_min / step` is an integer that shift is a whole number of turns, so
+/// `phi_0` is unchanged modulo 360 and the sign is measured rather than
+/// decoded — a negative one is then a real polarity inversion (a crossed
+/// differential pair, a reversed transformer, swapped pins) and must be
+/// accepted.
+///
+/// When `f_min / step` is not an integer the shift lands on a different
+/// residue, and because the residues it reaches are spaced by `360/q` for a
+/// rational ratio `p/q`, some member of the lattice crosses the real axis:
+/// the sign is a coin flip and the run must be refused.
+fn dc_sign_survives_the_turn_lattice(first_hz: f64, step_hz: f64) -> bool {
+    // Written as an explicit finiteness test so a NaN step or a NaN first
+    // frequency answers "no" instead of slipping through a comparison.
+    if !step_hz.is_finite() || step_hz <= 0.0 || !first_hz.is_finite() {
+        return false;
+    }
+    let ratio = first_hz / step_hz;
+    (ratio - ratio.round()).abs() <= 1e-9 * ratio.abs().max(1.0)
+}
+
+impl PhaseFitV1 {
+    /// Refuse a fit that no passive network could have produced.
+    ///
+    /// The residual cannot decide this: three points leave two degrees of
+    /// freedom, so a whole-turn-shifted slope fits the measured phases just as
+    /// exactly as the right one (verified on the real ADS decimations, where
+    /// both branches leave a 0.00 deg residual). Only a physical prior can.
+    fn validate(
+        &self,
+        step_hz: f64,
+        role: DcParameterRoleV1,
+    ) -> Result<(), CascadeError> {
+        if self.points_used < 2 {
+            return Ok(());
+        }
+        let reject = |reason| CascadeError::NonCausalDcPhaseFit {
+            group_delay_s_bits: self.group_delay_s.to_bits(),
+            phase_fit_deg_bits: self.phase_intercept_deg.to_bits(),
+            bound_s_bits: if step_hz > 0.0 {
+                (1.0 / step_hz).to_bits()
+            } else {
+                f64::INFINITY.to_bits()
+            },
+            step_hz_bits: step_hz.to_bits(),
+            first_hz_bits: self.first_frequency_hz.to_bits(),
+            reason,
+        };
+        // A passive network cannot advance in phase with frequency.
+        if self.group_delay_s < 0.0 {
+            return Err(reject(DcPhaseFitRejectionV1::NegativeGroupDelay));
+        }
+        // The causal branch of `unwrap_phase_deg` folds each measured step into
+        // (-360, 0] deg, so the delay it can represent is bounded by one whole
+        // turn per measured step. A larger fit means the fit window and the
+        // measured step disagree and the slope is meaningless. This is a
+        // property of the measurement grid: a 50 ns cable swept at 0.5 GHz
+        // steps lands here, and the remedy is a finer step, not a new channel.
+        if step_hz > 0.0 && self.group_delay_s > 1.0 / step_hz {
+            return Err(reject(DcPhaseFitRejectionV1::GroupDelayBeyondBound));
+        }
+        // A negative DC transmission is evidence of a lost whole turn only when
+        // the sweep admits one. `aliased_steps` is not the discriminator: the
+        // real ADS channel decimated to a 1 GHz step from 2.5 GHz folds to a
+        // -40 deg step and reports `aliased_steps = 0` while its true rotation
+        // is -400 deg per point, so keying off that counter would let the D1e
+        // defect straight back in. The lattice of whole turns is the
+        // discriminator — see `dc_sign_survives_the_turn_lattice`. When the
+        // sign survives it, the sweep measured a polarity inversion and the fit
+        // is written with the negative sign it found; otherwise the sign is a
+        // coin flip and the run is refused.
+        if role == DcParameterRoleV1::Transmission
+            && self.phase_intercept_deg.to_radians().cos() < -DC_TRANSMISSION_SIGN_TOLERANCE
+            && !dc_sign_survives_the_turn_lattice(self.first_frequency_hz, step_hz)
+        {
+            return Err(reject(DcPhaseFitRejectionV1::NegativeTransmissionDcGain));
+        }
+        Ok(())
+    }
+}
+
+/// Fit `phi(f) = phi_0 - 360*tau*f` on the lowest measured points.
+///
+/// A single measured point cannot define a slope, so it yields `tau = 0` and
+/// the phase of that point.
+fn fit_linear_phase(frequencies: &[Hertz], values: &[Complex<f64>]) -> PhaseFitV1 {
+    let count = frequencies.len().min(DC_PHASE_POINT_LIMIT);
+    if count == 0 {
+        return PhaseFitV1 {
+            phase_intercept_deg: 0.0,
+            group_delay_s: 0.0,
+            points_used: 0,
+            first_frequency_hz: frequencies.first().map(|f| f.get()).unwrap_or(0.0),
+            aliased_steps: 0,
+            largest_step_deg: 0.0,
+        };
+    }
+    let phases = (0..count)
+        .map(|index| {
+            let value = values[index];
+            value.im.atan2(value.re).to_degrees()
+        })
+        .collect::<Vec<_>>();
+    if count == 1 {
+        return PhaseFitV1 {
+            phase_intercept_deg: phases[0],
+            group_delay_s: 0.0,
+            points_used: 1,
+            first_frequency_hz: frequencies.first().map(|f| f.get()).unwrap_or(0.0),
+            aliased_steps: 0,
+            largest_step_deg: 0.0,
+        };
+    }
+    let unwrapped = unwrap_phase_deg(&phases);
+    let mut aliased_steps = 0_usize;
+    let mut largest_step_deg = 0.0_f64;
+    for pair in unwrapped.windows(2) {
+        let step = pair[1] - pair[0];
+        largest_step_deg = largest_step_deg.max(step.abs());
+        if step < -180.0 {
+            aliased_steps += 1;
+        }
+    }
+    let n = count as f64;
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for index in 0..count {
+        let x = frequencies[index].get();
+        let y = unwrapped[index];
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let denominator = n * sxx - sx * sx;
+    if denominator.abs() <= 1e-12 * (n * sxx).max(1.0) {
+        return PhaseFitV1 {
+            phase_intercept_deg: unwrapped[0],
+            group_delay_s: 0.0,
+            points_used: count,
+            first_frequency_hz: frequencies.first().map(|f| f.get()).unwrap_or(0.0),
+            aliased_steps,
+            largest_step_deg,
+        };
+    }
+    let slope_deg_per_hz = (n * sxy - sx * sy) / denominator;
+    let intercept = (sy * sxx - sx * sxy) / denominator;
+    if !slope_deg_per_hz.is_finite() || !intercept.is_finite() {
+        return PhaseFitV1 {
+            phase_intercept_deg: unwrapped[0],
+            group_delay_s: 0.0,
+            points_used: count,
+            first_frequency_hz: frequencies.first().map(|f| f.get()).unwrap_or(0.0),
+            aliased_steps,
+            largest_step_deg,
+        };
+    }
+    // phi(f) = phi_0 - 360 * tau * f, so tau = -slope / 360.
+    let group_delay_s = -slope_deg_per_hz / 360.0;
+    // A delay ramp can push the intercept several turns away from zero; the
+    // value only matters modulo 360, and reporting 360 deg instead of 0 would
+    // make the record look like a sign problem when it is not.
+    let mut phase_intercept_deg = intercept % 360.0;
+    if phase_intercept_deg > 180.0 {
+        phase_intercept_deg -= 360.0;
+    } else if phase_intercept_deg <= -180.0 {
+        phase_intercept_deg += 360.0;
+    }
+    PhaseFitV1 {
+        phase_intercept_deg,
+        group_delay_s,
+        points_used: count,
+        first_frequency_hz: frequencies[0].get(),
+        aliased_steps,
+        largest_step_deg,
+    }
+}
+
+/// Fit the de-delayed DC model of one complex sampled response.
+///
+/// The parameter is treated as a reflection coefficient, so only the delay
+/// itself is checked against a prior. Callers that know the parameter is a
+/// through path must use [`fit_dc_linear_model_for_role`] so a sign flip caused
+/// by lost whole turns is refused instead of synthesized.
+pub fn fit_dc_linear_model(
+    frequencies: &[Hertz],
+    values: &[Complex<f64>],
+) -> Result<DcLinearModelV1, CascadeError> {
+    fit_dc_linear_model_for_role(frequencies, values, DcParameterRoleV1::Reflection)
+}
+
+/// Fit the de-delayed DC model of one complex sampled response, refusing a fit
+/// that no passive network could have produced.
+///
+/// `role` decides whether the sign of the extrapolated DC value is itself a
+/// physical statement (see [`DcParameterRoleV1`]).
+pub fn fit_dc_linear_model_for_role(
+    frequencies: &[Hertz],
+    values: &[Complex<f64>],
+    role: DcParameterRoleV1,
+) -> Result<DcLinearModelV1, CascadeError> {
+    if frequencies.len() < 2 || frequencies.len() != values.len() {
+        return Err(CascadeError::TooFewSamples);
+    }
+    let magnitudes = values.iter().map(|value| value.norm()).collect::<Vec<_>>();
+    let (magnitude_intercept, magnitude_slope_per_hz, magnitude_points) =
+        fit_magnitude_line(frequencies, &magnitudes).ok_or(CascadeError::TooFewSamples)?;
+    let phase = fit_linear_phase(frequencies, values);
+    let step_hz = frequencies[1].get() - frequencies[0].get();
+    phase.validate(step_hz, role)?;
+    Ok(DcLinearModelV1 {
+        magnitude_intercept,
+        magnitude_slope_per_hz,
+        phase_intercept_deg: phase.phase_intercept_deg,
+        group_delay_s: phase.group_delay_s,
+        magnitude_points,
+        phase_points: phase.points_used,
+        aliased_steps: phase.aliased_steps,
+        largest_phase_step_deg: phase.largest_step_deg,
+    })
+}
+
+/// Extrapolate the DC magnitude of a sampled spectrum from its lowest points.
+///
+/// A phase-rotated sample is not a DC value. On a 0.25 m line the measured
+/// `S21` already sits at -20 deg at 0.05 GHz, so copying `Re(S21)` into the DC
+/// bin scales the gain by `cos(20 deg) = 0.94`. The DC limit of a passive
+/// network is real, so this keeps the magnitude and zeroes the phase,
+/// extrapolating `|X|` linearly through the lowest
+/// [`DC_EXTRAPOLATION_POINT_LIMIT`] measured points (2 when only 2 exist).
+///
+/// This is the magnitude-only entry point: it reports `phi_0 = 0` and cannot
+/// recover a polarity inversion. Callers that have the complex samples must
+/// use [`extrapolate_spectrum_at_dc`].
+pub fn extrapolate_magnitude_at_dc(
+    frequencies: &[Hertz],
+    magnitudes: &[f64],
+) -> Result<DcMagnitudeExtrapolationV1, CascadeError> {
+    if frequencies.is_empty() || frequencies.len() != magnitudes.len() {
+        return Err(CascadeError::TooFewSamples);
+    }
+    if frequencies[0].get() == 0.0 {
+        return Ok(DcMagnitudeExtrapolationV1 {
+            method: DcSynthesisMethodV1::Measured,
+            points_used: 0,
+            value: magnitudes[0].abs(),
+            phase_fit_deg: 0.0,
+            group_delay_s: 0.0,
+            points_used_phase: 0,
+            aliased_steps: 0,
+            largest_phase_step_deg: 0.0,
+        });
+    }
+    let Some((intercept, _, count)) = fit_magnitude_line(frequencies, magnitudes) else {
+        return Err(CascadeError::TooFewSamples);
+    };
+    if intercept <= 0.0 {
+        // The local slope does not extrapolate to a positive DC magnitude
+        // (for example a notch just above the sweep start). Holding the lowest
+        // measured magnitude is the only statement the data supports.
+        return Ok(DcMagnitudeExtrapolationV1 {
+            method: DcSynthesisMethodV1::LowestMeasuredMagnitudeHeld,
+            points_used: 1,
+            value: magnitudes[0].abs(),
+            phase_fit_deg: 0.0,
+            group_delay_s: 0.0,
+            points_used_phase: 0,
+            aliased_steps: 0,
+            largest_phase_step_deg: 0.0,
+        });
+    }
+    Ok(DcMagnitudeExtrapolationV1 {
+        method: DcSynthesisMethodV1::MagnitudeLinearExtrapolation,
+        points_used: count,
+        value: intercept,
+        phase_fit_deg: 0.0,
+        group_delay_s: 0.0,
+        points_used_phase: 0,
+        aliased_steps: 0,
+        largest_phase_step_deg: 0.0,
+    })
+}
+
+/// Extrapolate the complex DC value of a sampled spectrum by removing the
+/// linear delay ramp first.
+///
+/// The sign of a DC value is not a property of `Re(X(f_min))`: once the
+/// measured phase passes 90 deg, `Re(X)` has crossed zero and the previous
+/// "sign of the lowest measured real part" rule flips the whole DC gain. On a
+/// 0.25 m line `S21` is at -100 deg by 0.25 GHz, so that rule returned a
+/// negative gain for a positive one. Fitting `phi(f) = phi_0 - 360*tau*f` and
+/// extrapolating `|X|` linearly gives `X(0) = |X(0)| * exp(j*phi_0)`, and a
+/// lossless line has `phi_0 = 0` by construction, so reflections land on the
+/// correct side of zero without any sign heuristic.
+///
+/// Returns the recomputable record and the complex DC value. A caller that
+/// needs a real DC bin (Hermitian symmetry) takes its real part and must say
+/// so; the imaginary part is reported in the record's `phase_fit_deg`.
+///
+/// This entry point treats the parameter as a reflection coefficient. A through
+/// path must go through [`extrapolate_spectrum_at_dc_for_role`], which refuses
+/// a fit that lost whole turns instead of writing a negative gain into DC.
+pub fn extrapolate_spectrum_at_dc(
+    frequencies: &[Hertz],
+    values: &[Complex<f64>],
+) -> Result<(DcMagnitudeExtrapolationV1, Complex<f64>), CascadeError> {
+    extrapolate_spectrum_at_dc_for_role(frequencies, values, DcParameterRoleV1::Reflection)
+}
+
+/// [`extrapolate_spectrum_at_dc`] with the physical role of the parameter made
+/// explicit, so a through path's DC sign is checked instead of trusted.
+pub fn extrapolate_spectrum_at_dc_for_role(
+    frequencies: &[Hertz],
+    values: &[Complex<f64>],
+    role: DcParameterRoleV1,
+) -> Result<(DcMagnitudeExtrapolationV1, Complex<f64>), CascadeError> {
+    if frequencies.is_empty() || frequencies.len() != values.len() {
+        return Err(CascadeError::TooFewSamples);
+    }
+    if frequencies[0].get() == 0.0 {
+        let value = values[0];
+        return Ok((
+            DcMagnitudeExtrapolationV1 {
+                method: DcSynthesisMethodV1::Measured,
+                points_used: 0,
+                value: value.norm(),
+                phase_fit_deg: value.im.atan2(value.re).to_degrees(),
+                group_delay_s: 0.0,
+                points_used_phase: 0,
+                aliased_steps: 0,
+                largest_phase_step_deg: 0.0,
+            },
+            value,
+        ));
+    }
+    let model = fit_dc_linear_model_for_role(frequencies, values, role)?;
+    let (phase_intercept_deg, group_delay_s, phase_points) =
+        (model.phase_intercept_deg, model.group_delay_s, model.phase_points);
+    if model.magnitude_intercept <= 0.0 {
+        let held = values[0];
+        return Ok((
+            DcMagnitudeExtrapolationV1 {
+                method: DcSynthesisMethodV1::LowestMeasuredMagnitudeHeld,
+                points_used: 1,
+                value: held.norm(),
+                phase_fit_deg: phase_intercept_deg,
+                group_delay_s,
+                points_used_phase: phase_points,
+                aliased_steps: model.aliased_steps,
+                largest_phase_step_deg: model.largest_phase_step_deg,
+            },
+            Complex::new(held.norm(), 0.0),
+        ));
+    }
+    let dc = model.evaluate(0.0);
+    Ok((
+        DcMagnitudeExtrapolationV1 {
+            method: DcSynthesisMethodV1::LinearPhaseDeembedded,
+            points_used: model.magnitude_points,
+            value: model.magnitude_intercept,
+            phase_fit_deg: phase_intercept_deg,
+            group_delay_s,
+            points_used_phase: phase_points,
+            aliased_steps: model.aliased_steps,
+            largest_phase_step_deg: model.largest_phase_step_deg,
+        },
+        dc,
+    ))
+}
+
 /// Time-domain impulse response kernel metrics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KernelMetricsV1 {
@@ -663,9 +1390,11 @@ pub struct KernelMetricsV1 {
     /// synthesized from the lowest measured frequency. Callers must surface
     /// this; a synthesized DC bin is never silent.
     pub dc_synthesized: bool,
-    /// Frequency of the measured point the synthesized DC bin was taken from,
-    /// or 0.0 when the grid already contained f = 0.
+    /// Frequency of the lowest measured point the synthesized DC bin was
+    /// extrapolated from, or 0.0 when the grid already contained f = 0.
     pub dc_source_frequency_hz: f64,
+    /// How the DC magnitude was obtained, with the value written into the bin.
+    pub dc_magnitude: DcMagnitudeExtrapolationV1,
 }
 
 /// Perform one single final FD-to-TD transformation from the loaded voltage
@@ -686,16 +1415,23 @@ pub struct KernelMetricsV1 {
 ///
 /// Real EDA exports commonly start above 0 Hz: AEDT HFSS 3D Layout sweeps
 /// 1–64 GHz by default, so a required f = 0 sample would reject every real
-/// scan. When the grid has no f = 0 point, this function synthesizes the DC
-/// bin from the **lowest measured frequency point**, taking its real part and
-/// discarding the imaginary part (a DC bin must be real for Hermitian
-/// symmetry). Rationale: the measured transfer of a passive interconnect is
-/// analytic and slowly varying near DC relative to the sweep start, so the
-/// nearest measured sample is the least-assumption estimate of the f → 0
-/// limit; it does not invent poles, a fit, or an extrapolation that the data
-/// cannot support, and it preserves the network's DC gain far better than
-/// zero-filling. The choice is reported through
-/// [`KernelMetricsV1::dc_synthesized`] so no caller can apply it silently.
+/// scan. When the grid has no f = 0 point, the linear phase
+/// `phi(f) = phi_0 - 360*tau*f` is fitted on the lowest measured points and
+/// removed, `|X(0)|` is extrapolated linearly, and the DC value is
+/// `Re(|X(0)| * exp(j*phi_0))` — see [`extrapolate_spectrum_at_dc`].
+///
+/// Copying `Re(X(f_min))` instead — the previous rule — is not a DC value on a
+/// physically long channel: at 0.05 GHz the measured `S21` of a 0.25 m line is
+/// already 20 deg off the real axis, so the DC gain came out 6 % low and the
+/// impulse response stopped summing to the measured DC gain. Taking the sign
+/// from `Re(X(f_min))` is worse still: past 90 deg of rotation that real part
+/// is negative, and the whole DC gain flips. De-embedding the delay makes
+/// `phi_0` a property of the network rather than of where the sweep happened to
+/// start, so a lossless line lands on `+1` and a reflection lands on the side
+/// its DC value actually has.
+///
+/// The choice, the points used and the value written are reported through
+/// [`KernelMetricsV1::dc_magnitude`] so no caller can apply it silently.
 pub fn spectrum_to_discrete_kernel(
     frequencies: &[Hertz],
     transfer: &[Complex<f64>],
@@ -753,11 +1489,28 @@ pub fn spectrum_to_discrete_kernel(
     // Prepare full two-sided spectrum
     let mut full_spectrum = vec![Complex::new(0.0, 0.0); n_fft];
 
-    if !has_dc {
-        // Documented DC synthesis: take the lowest measured point, keep its
-        // real part only. See the function-level contract for the rationale.
-        full_spectrum[0] = Complex::new(transfer[0].re, 0.0);
-    }
+    let dc_magnitude = if has_dc {
+        DcMagnitudeExtrapolationV1 {
+            method: DcSynthesisMethodV1::Measured,
+            points_used: 0,
+            value: transfer[0].norm(),
+            phase_fit_deg: transfer[0].im.atan2(transfer[0].re).to_degrees(),
+            group_delay_s: 0.0,
+            points_used_phase: 0,
+            aliased_steps: 0,
+            largest_phase_step_deg: 0.0,
+        }
+    } else {
+        // Documented DC synthesis: strip the linear delay ramp, extrapolate the
+        // magnitude, and project the resulting DC limit onto the real axis for
+        // Hermitian symmetry. See the function-level contract for the rationale.
+        // The argument is a loaded voltage transfer, a through path, so a
+        // negative DC limit is refused rather than written into the bin.
+        let (extrapolation, dc) =
+            extrapolate_spectrum_at_dc_for_role(frequencies, transfer, DcParameterRoleV1::Transmission)?;
+        full_spectrum[0] = Complex::new(dc.re, 0.0);
+        extrapolation
+    };
 
     for (k, (&freq, &h_val)) in frequencies.iter().zip(transfer).enumerate() {
         let bin = first_bin + k;
@@ -859,6 +1612,7 @@ pub fn spectrum_to_discrete_kernel(
         precursor_energy_ratio: precursor_ratio,
         dc_synthesized: !has_dc,
         dc_source_frequency_hz: if has_dc { 0.0 } else { frequencies[0].get() },
+        dc_magnitude,
     };
 
     Ok((kernel, metrics))
@@ -1559,6 +2313,476 @@ mod tests {
         assert_eq!(metrics.peak_index, 128);
         assert!((metrics.peak_time_s - tau).abs() < 1e-14);
         assert!(kernel[128] > 0.99); // near unity impulse
+    }
+
+    #[test]
+    fn test_dc_synthesis_keeps_magnitude_instead_of_projecting_phase() {
+        // A lossless 1.1 ns line sampled from 0.05 GHz up: every measured S21
+        // sits on the unit circle, but the lowest one is already 20 deg off the
+        // real axis. Copying its real part (the old rule) would synthesize a DC
+        // gain of cos(20 deg) = 0.94 and the impulse response would no longer
+        // sum to 1.
+        let dt = Seconds::try_new(1.953125e-12).unwrap();
+        let df = 125.0e6;
+        let tau = 1.1e-9;
+        let grid = make_grid(513, df)
+            .into_iter()
+            .skip(1) // no f = 0 sample: the grid starts at 0.125 GHz
+            .collect::<Vec<_>>();
+        let z0 = Ohms::try_new(50.0).unwrap();
+        let delay = create_analytic_delay_network(&grid, z0, tau).unwrap();
+        let term = TerminationParamsV1::new(z0, 0.0).unwrap();
+        let transfer = calculate_loaded_voltage_transfer(&delay, term, term).unwrap();
+
+        let lowest_phase_deg = transfer[0].im.atan2(transfer[0].re).to_degrees();
+        assert!(lowest_phase_deg.abs() > 10.0, "fixture must be phase-rotated");
+
+        let (kernel, metrics) =
+            spectrum_to_discrete_kernel(&grid, &transfer, dt, false, None).unwrap();
+        assert!(metrics.dc_synthesized);
+        assert_eq!(
+            metrics.dc_magnitude.method,
+            DcSynthesisMethodV1::LinearPhaseDeembedded
+        );
+        assert!((metrics.dc_magnitude.value - 1.0).abs() < 1e-9);
+        // A lossless line has phi_0 = 0, so the de-embedded DC value is +1.
+        assert!(metrics.dc_magnitude.phase_fit_deg.abs() < 1e-3);
+        assert!((metrics.dc_magnitude.group_delay_s - tau).abs() < 1e-12);
+
+        let dc_sum = kernel.iter().sum::<f64>();
+        assert!(
+            (dc_sum - 1.0).abs() < 1e-3,
+            "sum of the impulse response {dc_sum} must recover the DC gain, not cos(phi)"
+        );
+    }
+
+    #[test]
+    fn test_dc_synthesis_recovers_the_sign_past_ninety_degrees_of_rotation() {
+        // The same lossless line, but sampled from 0.9 GHz where the phase has
+        // already passed -135 deg and Re(S21) is negative. Any rule that takes
+        // the sign from the lowest measured real part returns -1 for a DC gain
+        // of +1, which is the whole channel inverted.
+        let dt = Seconds::try_new(1.953125e-12).unwrap();
+        let df = 125.0e6;
+        let tau = 1.0e-9;
+        let start_bin = 3; // 0.375 GHz: -135 deg
+        let grid = make_grid(513, df)
+            .into_iter()
+            .skip(start_bin)
+            .collect::<Vec<_>>();
+        let z0 = Ohms::try_new(50.0).unwrap();
+        let delay = create_analytic_delay_network(&grid, z0, tau).unwrap();
+        let term = TerminationParamsV1::new(z0, 0.0).unwrap();
+        let transfer = calculate_loaded_voltage_transfer(&delay, term, term).unwrap();
+
+        let lowest_phase_deg = transfer[0].im.atan2(transfer[0].re).to_degrees();
+        assert!(
+            lowest_phase_deg.abs() > 90.0,
+            "fixture must rotate past 90 deg, got {lowest_phase_deg}"
+        );
+        assert!(transfer[0].re < 0.0, "Re(X) must be negative for this test");
+
+        let (kernel, metrics) =
+            spectrum_to_discrete_kernel(&grid, &transfer, dt, false, None).unwrap();
+        assert_eq!(
+            metrics.dc_magnitude.method,
+            DcSynthesisMethodV1::LinearPhaseDeembedded
+        );
+        assert!(
+            metrics.dc_magnitude.phase_fit_deg.abs() < 1e-3,
+            "phi_0 must be 0 for a lossless line, got {}",
+            metrics.dc_magnitude.phase_fit_deg
+        );
+        let dc_sum = kernel.iter().sum::<f64>();
+        assert!(
+            (dc_sum - 1.0).abs() < 1e-3,
+            "sum of the impulse response {dc_sum} must be +1, not -1"
+        );
+    }
+
+    #[test]
+    fn test_phase_unwrap_decodes_a_step_above_180_degrees_onto_the_causal_branch() {
+        // A lossless line rotating -200 deg per measured point folds to +160
+        // deg, so the principal interval alone reports a rising phase: the fit
+        // then has a +360/df slope bias and a -360*f_min/df intercept bias.
+        // Here f_min = 2.5 GHz and df = 1 GHz, so the folded fit lands on
+        // phi_0 = -180 deg with a negative delay — the exact sign flip the
+        // causal branch exists to prevent.
+        let step_hz = 1.0e9;
+        let tau = 200.0 / 360.0 / 1e9;
+        let grid = (0..3)
+            .map(|index| Hertz::try_new(2.5e9 + index as f64 * step_hz).unwrap())
+            .collect::<Vec<_>>();
+        let values = grid
+            .iter()
+            .map(|frequency| {
+                let phase = -2.0 * std::f64::consts::PI * tau * frequency.get();
+                Complex::new(phase.cos(), phase.sin())
+            })
+            .collect::<Vec<_>>();
+
+        let model =
+            fit_dc_linear_model_for_role(&grid, &values, DcParameterRoleV1::Transmission)
+                .expect("the causal branch makes this a passive ramp");
+        assert_eq!(model.phase_points, 3);
+        assert_eq!(model.aliased_steps, 2);
+        assert!(
+            (model.largest_phase_step_deg - 200.0).abs() < 1e-9,
+            "largest step {} must record the aliased rotation",
+            model.largest_phase_step_deg
+        );
+        assert!(
+            (model.group_delay_s - tau).abs() < 1e-15,
+            "group delay {} must be +{tau}, not the folded -{}",
+            model.group_delay_s,
+            tau
+        );
+        assert!(
+            model.phase_intercept_deg.abs() < 1e-9,
+            "phi_0 {} must be 0 for a lossless line",
+            model.phase_intercept_deg
+        );
+        assert!(model.magnitude_intercept > 0.0);
+    }
+
+    #[test]
+    fn test_dc_phase_fit_refuses_a_negative_transmission_dc_gain_when_the_sign_is_ambiguous() {
+        // Losing a whole turn per point hides itself: this line truly rotates
+        // -400 deg per measured point, which folds to -40 deg, so the fitted
+        // delay of 0.111 ns is positive and below the 1/df bound and the alias
+        // counter stays at 0. Only phi_0 gives it away — it lands on +180 deg,
+        // i.e. a through path with a negative DC transmission coefficient, on a
+        // grid (2.5 GHz lowest point, 1 GHz step) where whole turns would flip
+        // the sign.
+        let step_hz = 1.0e9;
+        let tau_measured = 400.0 / 360.0 / 1e9;
+        let grid = (0..3)
+            .map(|index| Hertz::try_new(2.5e9 + index as f64 * step_hz).unwrap())
+            .collect::<Vec<_>>();
+        let values = grid
+            .iter()
+            .map(|frequency| {
+                let phase = -2.0 * std::f64::consts::PI * tau_measured * frequency.get();
+                Complex::new(phase.cos(), phase.sin())
+            })
+            .collect::<Vec<_>>();
+
+        let error = fit_dc_linear_model_for_role(&grid, &values, DcParameterRoleV1::Transmission)
+            .expect_err("a negative DC transmission coefficient must be refused");
+        match error {
+            CascadeError::NonCausalDcPhaseFit {
+                group_delay_s_bits,
+                phase_fit_deg_bits,
+                bound_s_bits,
+                step_hz_bits,
+                first_hz_bits,
+                reason,
+            } => {
+                assert_eq!(reason, DcPhaseFitRejectionV1::NegativeTransmissionDcGain);
+                assert_eq!(reason.as_str(), "negative_transmission_dc_gain");
+                let group_delay = f64::from_bits(group_delay_s_bits);
+                // The refusal must report the fit it actually rejected, not a
+                // placeholder: positive, plausible, and wrong.
+                assert!((group_delay - 1.0 / 9.0 / 1e9).abs() < 1e-16, "{group_delay}");
+                assert!(group_delay > 0.0);
+                let intercept = f64::from_bits(phase_fit_deg_bits);
+                assert!((intercept.abs() - 180.0).abs() < 1e-9, "{intercept}");
+                assert_eq!(f64::from_bits(bound_s_bits), 1.0 / step_hz);
+                assert_eq!(f64::from_bits(step_hz_bits), step_hz);
+                assert_eq!(f64::from_bits(first_hz_bits), 2.5e9);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // A reflection coefficient may be negative at DC; its sign is set by
+        // the mismatch, so the same fit must be accepted for S11/S22.
+        let reflection = fit_dc_linear_model_for_role(&grid, &values, DcParameterRoleV1::Reflection)
+            .expect("reflection parameters carry no DC sign prior");
+        assert!(reflection.group_delay_s > 0.0);
+    }
+
+    #[test]
+    fn test_dc_phase_fit_accepts_a_real_polarity_inversion() {
+        // A differential pair crossed in a connector gives S21(0) = -1 with a
+        // perfectly ordinary delay. This mirrors the measured probe exactly:
+        // tau = 222.222 ps, 1.0 GHz up at a 50 MHz step, phase(1 GHz) = +100 deg.
+        // Every step is -18 deg, so nothing is folded; the lowest point sits at
+        // 20 whole steps, so a whole-turn shift moves phi_0 by a whole number of
+        // turns and cannot change the sign. Refusing this would reject a
+        // physically valid channel and regress on the previous round.
+        let step_hz = 50e6;
+        // 2/9 ns: exactly -80 deg at 1 GHz, so phase(1 GHz) = +100 deg exactly.
+        let tau = 2.0 / 9.0 * 1e-9;
+        let grid = (0..3)
+            .map(|index| Hertz::try_new(1.0e9 + index as f64 * step_hz).unwrap())
+            .collect::<Vec<_>>();
+        let values = grid
+            .iter()
+            .map(|frequency| {
+                let phase =
+                    std::f64::consts::PI - 2.0 * std::f64::consts::PI * tau * frequency.get();
+                Complex::new(phase.cos(), phase.sin())
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            (values[0].im.atan2(values[0].re).to_degrees() - 100.0).abs() < 1e-6,
+            "fixture must mirror the probe: phase(1 GHz) = +100 deg"
+        );
+        let model = fit_dc_linear_model_for_role(&grid, &values, DcParameterRoleV1::Transmission)
+            .expect("a polarity inversion whose sign survives the turn lattice is physical");
+        assert_eq!(model.aliased_steps, 0);
+        assert!(
+            (model.phase_intercept_deg.abs() - 180.0).abs() < 1e-6,
+            "phi_0 {} must be a half turn",
+            model.phase_intercept_deg
+        );
+        assert!(
+            (model.group_delay_s - tau).abs() < 1e-18,
+            "group delay {} must stay {tau}",
+            model.group_delay_s
+        );
+        let dc = model.evaluate(0.0);
+        assert!(
+            (dc.re + 1.0).abs() < 1e-9 && dc.im.abs() < 1e-9,
+            "DC value {dc:?} must be -1"
+        );
+
+        // A whole-turn alias is indistinguishable on this grid, but here it is
+        // harmless: phi_0 moves by -360*m*20, a whole number of turns.
+        assert!(dc_sign_survives_the_turn_lattice(1.0e9, 50e6));
+        assert!(!dc_sign_survives_the_turn_lattice(0.75e9, 0.5e9));
+    }
+
+    #[test]
+    fn test_the_turn_lattice_not_the_alias_counter_decides_the_dc_sign() {
+        // The real ADS channel decimated to a 1 GHz step from 2.5 GHz truly
+        // rotates -400 deg per point. Folding that into (-180, 180] gives
+        // -40 deg, so `aliased_steps` stays 0 and the causal branch is never
+        // exercised — yet phi_0 lands on +179.999 deg and the DC gain comes out
+        // negative. A rule keyed on `aliased_steps > 0` would accept that -0.9619
+        // bin and let the D1e defect back in. The discriminator has to be the
+        // turn lattice: 2.5 GHz at a 1 GHz step is 2.5 steps, so a whole turn
+        // moves phi_0 by a half turn and flips the sign.
+        let step_hz = 1.0e9;
+        let tau_measured = 400.0 / 360.0 / 1e9;
+        let grid = (0..3)
+            .map(|index| Hertz::try_new(2.5e9 + index as f64 * step_hz).unwrap())
+            .collect::<Vec<_>>();
+        let values = grid
+            .iter()
+            .map(|frequency| {
+                let phase = -2.0 * std::f64::consts::PI * tau_measured * frequency.get();
+                Complex::new(phase.cos(), phase.sin())
+            })
+            .collect::<Vec<_>>();
+        // Confirm the trap this test guards: the counter says nothing is aliased.
+        let fit = fit_linear_phase(&grid, &values);
+        assert_eq!(fit.aliased_steps, 0, "the folded step is only -40 deg");
+        assert!(
+            fit.phase_intercept_deg.to_radians().cos() < -0.99,
+            "phi_0 {} is a half turn",
+            fit.phase_intercept_deg
+        );
+        assert!(!dc_sign_survives_the_turn_lattice(2.5e9, step_hz));
+        assert!(
+            fit_dc_linear_model_for_role(&grid, &values, DcParameterRoleV1::Transmission).is_err(),
+            "an ambiguous sign must be refused even though aliased_steps is 0"
+        );
+    }
+
+    #[test]
+    fn test_dc_phase_fit_validate_is_a_defensive_net_behind_the_causal_unwrap() {
+        // The two delay checks cannot be reached through `fit_linear_phase`:
+        // the causal branch folds every step into (-360, 0], so a fit through
+        // it always has tau >= 0 and tau <= one turn per measured step. They
+        // exist so a caller that feeds an already-unwrapped ramp, or a
+        // numerical edge, still fails closed instead of writing a DC bin. Both
+        // are therefore exercised on the fit directly.
+        let step_hz = 1.0e9;
+        let negative = PhaseFitV1 {
+            phase_intercept_deg: 10.0,
+            group_delay_s: -0.5e-9,
+            points_used: 3,
+            first_frequency_hz: 2.5e9,
+            aliased_steps: 0,
+            largest_step_deg: 180.0,
+        };
+        let error = negative
+            .validate(step_hz, DcParameterRoleV1::Reflection)
+            .expect_err("an advancing phase is not passive");
+        assert!(
+            matches!(
+                error,
+                CascadeError::NonCausalDcPhaseFit {
+                    reason: DcPhaseFitRejectionV1::NegativeGroupDelay,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let too_long = PhaseFitV1 {
+            phase_intercept_deg: 10.0,
+            group_delay_s: 2.5 / step_hz,
+            points_used: 3,
+            first_frequency_hz: 2.5e9,
+            aliased_steps: 0,
+            largest_step_deg: 360.0,
+        };
+        let error = too_long
+            .validate(step_hz, DcParameterRoleV1::Reflection)
+            .expect_err("more than one turn per measured step is not representable");
+        assert!(
+            matches!(
+                error,
+                CascadeError::NonCausalDcPhaseFit {
+                    reason: DcPhaseFitRejectionV1::GroupDelayBeyondBound,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        // Exactly one turn per step is the edge the causal branch can express.
+        let at_bound = PhaseFitV1 {
+            group_delay_s: 1.0 / step_hz,
+            ..too_long
+        };
+        assert!(at_bound.validate(step_hz, DcParameterRoleV1::Reflection).is_ok());
+
+        // A single measured point cannot define a slope, so it is never judged.
+        let one_point = PhaseFitV1 {
+            points_used: 1,
+            ..negative
+        };
+        assert!(one_point.validate(step_hz, DcParameterRoleV1::Reflection).is_ok());
+    }
+
+    #[test]
+    fn test_group_delay_bound_message_blames_the_step_not_the_channel() {
+        // A 50 ns cable swept at 0.5 GHz steps is an ordinary measurement; the
+        // bound is one turn per step (2 ns), so it is refused. The message must
+        // say the grid is too coarse and name the step that would work, instead
+        // of reading like a defect in the channel.
+        let step_hz = 0.5e9;
+        let fit = PhaseFitV1 {
+            phase_intercept_deg: -60.0,
+            group_delay_s: 50e-9,
+            points_used: 3,
+            first_frequency_hz: 1.0e9,
+            aliased_steps: 1,
+            largest_step_deg: 360.0,
+        };
+        let message = fit
+            .validate(step_hz, DcParameterRoleV1::Reflection)
+            .expect_err("50 ns exceeds one turn at 0.5 GHz")
+            .to_string();
+        assert!(message.contains("group_delay_beyond_bound"), "{message}");
+        assert!(
+            message.contains("measured step of 500000000 Hz"),
+            "the message must name the measured step: {message}"
+        );
+        assert!(
+            message.contains("one turn (2 ns)"),
+            "the message must state the bound the step allows: {message}"
+        );
+        assert!(
+            message.contains("cannot resolve a 50 ns channel"),
+            "the message must name the delay it could not resolve: {message}"
+        );
+        assert!(
+            message.contains("the grid is too coarse for the delay, not the channel at fault"),
+            "the message must say the fault is the grid: {message}"
+        );
+        assert!(
+            message.contains("below 20000000 Hz"),
+            "the message must name the step that would resolve it: {message}"
+        );
+    }
+
+    #[test]
+    fn test_dc_model_reconstructs_the_phasor_below_the_measured_band() {
+        // Zero-order holding S(f_min) at 0.5 GHz is a different phasor: on a
+        // 1 ns line the hold point sits at -180 deg while the truth is near
+        // +180 deg. The de-delayed model has to land on the real phasor.
+        let df = 125.0e6;
+        let tau = 1.0e-9;
+        let z0 = Ohms::try_new(50.0).unwrap();
+        let grid = make_grid(513, df)
+            .into_iter()
+            .skip(8) // measured band starts at 1 GHz
+            .collect::<Vec<_>>();
+        let delay = create_analytic_delay_network(&grid, z0, tau).unwrap();
+        let term = TerminationParamsV1::new(z0, 0.0).unwrap();
+        let transfer = calculate_loaded_voltage_transfer(&delay, term, term).unwrap();
+
+        let (record, dc) = extrapolate_spectrum_at_dc(&grid, &transfer).unwrap();
+        assert_eq!(record.method, DcSynthesisMethodV1::LinearPhaseDeembedded);
+        assert!((record.group_delay_s - tau).abs() < 1e-12);
+        assert!(record.phase_fit_deg.abs() < 1e-3);
+        assert!((dc.re - 1.0).abs() < 1e-3);
+        assert!(dc.im.abs() < 1e-3);
+
+        let model = fit_dc_linear_model(&grid, &transfer).unwrap();
+        let at_half = model.evaluate(0.5e9);
+        // A matched lossless delay has H(f) = exp(-j*2*pi*f*tau) exactly.
+        let truth = {
+            let phase = -2.0 * std::f64::consts::PI * 0.5e9 * tau;
+            Complex::new(phase.cos(), phase.sin())
+        };
+        assert!(
+            (at_half.re - truth.re).abs() < 1e-3 && (at_half.im - truth.im).abs() < 1e-3,
+            "model at 0.5 GHz {at_half:?} must match the measured phasor {truth:?}"
+        );
+        // The hold point is a different phasor, which is why this matters.
+        assert!((transfer[0].re - truth.re).abs() > 1.0);
+    }
+
+    #[test]
+    fn test_dc_magnitude_extrapolation_is_recomputable_from_its_points() {
+        let grid = make_grid(4, 0.05e9).into_iter().skip(1).collect::<Vec<_>>();
+        let magnitudes = [0.90_f64, 0.88, 0.86];
+        let extrapolation = extrapolate_magnitude_at_dc(&grid, &magnitudes).unwrap();
+        assert_eq!(
+            extrapolation.method,
+            DcSynthesisMethodV1::MagnitudeLinearExtrapolation
+        );
+        assert_eq!(extrapolation.points_used, 3);
+        // Linear in f/f0 through the three lowest points, evaluated at f = 0.
+        let x = [1.0_f64, 2.0, 3.0];
+        let n = 3.0;
+        let (sx, sy) = (x.iter().sum::<f64>(), magnitudes.iter().sum::<f64>());
+        let sxx = x.iter().map(|v| v * v).sum::<f64>();
+        let sxy = x.iter().zip(magnitudes).map(|(v, m)| v * m).sum::<f64>();
+        let expected = (sy * sxx - sx * sxy) / (n * sxx - sx * sx);
+        assert!((extrapolation.value - expected).abs() < 1e-12);
+        assert!((extrapolation.value - 0.92).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_dc_magnitude_extrapolation_holds_a_rising_curve_instead_of_going_negative() {
+        // A notch just above the sweep start makes the local slope rise steeply
+        // with frequency, so the line extrapolates below zero; inventing a
+        // negative DC gain is worse than holding the lowest measured magnitude.
+        let grid = make_grid(4, 0.05e9).into_iter().skip(1).collect::<Vec<_>>();
+        let magnitudes = [0.010_f64, 0.030, 0.060];
+        let extrapolation = extrapolate_magnitude_at_dc(&grid, &magnitudes).unwrap();
+        assert_eq!(
+            extrapolation.method,
+            DcSynthesisMethodV1::LowestMeasuredMagnitudeHeld
+        );
+        assert_eq!(extrapolation.points_used, 1);
+        assert_eq!(extrapolation.value, 0.010);
+    }
+
+    #[test]
+    fn test_dc_magnitude_extrapolation_reports_a_measured_dc_bin() {
+        let grid = make_grid(4, 0.05e9);
+        let magnitudes = [0.5_f64, 0.4, 0.3, 0.2];
+        let extrapolation = extrapolate_magnitude_at_dc(&grid, &magnitudes).unwrap();
+        assert_eq!(extrapolation.method, DcSynthesisMethodV1::Measured);
+        assert_eq!(extrapolation.points_used, 0);
+        assert_eq!(extrapolation.value, 0.5);
     }
 
     #[test]
