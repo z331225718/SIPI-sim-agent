@@ -15,6 +15,11 @@ param([switch]$Check, [switch]$Channel)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# PowerShell's default pipeline output encoding is UTF-8 *with* a preamble on the
+# GitHub Windows runner, so JSON piped into `sipi.exe ... --stdin` arrives as
+# EF BB BF + payload and the CLI rejects it as invalid_input. Send BOM-less
+# UTF-8 from every pipeline that feeds a native stdin instead.
+$OutputEncoding = New-Object System.Text.UTF8Encoding $false
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $target = 'x86_64-pc-windows-msvc'
 $targetDir = Join-Path $root 'target'

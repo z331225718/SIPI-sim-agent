@@ -1,3 +1,8 @@
+# Standalone workspace root: the transport test builds this fixture by absolute
+# manifest path, outside any parent workspace. Without this it inherits
+# sipi-circuit's workspace root and `cargo build --manifest-path` fails.
+[workspace]
+
 [package]
 name = "ami-host-stub"
 version = "0.1.0"
