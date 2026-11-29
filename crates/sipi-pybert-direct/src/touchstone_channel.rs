@@ -1184,6 +1184,115 @@ fn assemble_stages(
     Ok((simulation_grid, stages, dc_coverage))
 }
 
+/// Assemble stages directly on the raw measured Touchstone frequency points for
+/// `--channel-policy idem-state-space-v1` with zero Cartesian resampling and
+/// zero zero-order-hold DC synthesis.
+fn assemble_stages_raw_for_idem(
+    specs: &[TouchstoneStageSpecV1],
+    base_dir: &Path,
+    ref_z: SipiOhms,
+    fallback_grid: &[SipiHertz],
+) -> Result<(Vec<SipiHertz>, Vec<AssembledStageV1>, DcCoverageV1), DirectRunError> {
+    let mut loaded: Vec<Option<(TwoPortSpectrumV1, String)>> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        loaded.push(if is_file_stage(spec) {
+            Some(load_touchstone_stage(spec, base_dir)?)
+        } else {
+            None
+        });
+    }
+
+    let active_grid = loaded
+        .iter()
+        .flatten()
+        .next()
+        .map(|(net, _)| net.frequencies().to_vec())
+        .unwrap_or_else(|| fallback_grid.to_vec());
+    if active_grid.len() < 2 {
+        return Err(invalid("IdEM stage assembly requires at least two frequency points"));
+    }
+
+    let mut stages = Vec::with_capacity(specs.len());
+    let mut stage_records = Vec::with_capacity(specs.len());
+    let mut measured_min_hz: Option<f64> = None;
+
+    for (spec, entry) in specs.iter().zip(loaded) {
+        match entry {
+            Some((net, effective_map)) => {
+                let first = net.frequencies()[0].get();
+                let last = net.frequencies()[net.frequencies().len() - 1].get();
+                measured_min_hz =
+                    Some(measured_min_hz.map_or(first, |current: f64| current.max(first)));
+                let network = if net.name() != spec.name {
+                    TwoPortSpectrumV1::try_new(
+                        &spec.name,
+                        net.reference_impedance(),
+                        net.frequencies().to_vec(),
+                        net.samples().to_vec(),
+                    )
+                    .map_err(|e| invalid(format!("naming stage failed: {e}")))?
+                } else {
+                    net
+                };
+                stage_records.push(None);
+                stages.push(AssembledStageV1 {
+                    diagnostic: json!({
+                        "name": spec.name,
+                        "kind": "touchstone",
+                        "source": spec.file_path.clone().or_else(|| Some("<inline content>".into())),
+                        "port_map": {
+                            "requested": spec.port_map.clone(),
+                            "effective": effective_map,
+                            "indices_1_based": {
+                                "tx_plus": net_port_map_indices(&effective_map)[0],
+                                "tx_minus": net_port_map_indices(&effective_map)[1],
+                                "rx_plus": net_port_map_indices(&effective_map)[2],
+                                "rx_minus": net_port_map_indices(&effective_map)[3],
+                            },
+                        },
+                        "resampling": {
+                            "method": "none_native_measured_grid_idem",
+                            "measured_points": network.sample_count(),
+                            "measured_min_hz": first,
+                            "measured_max_hz": last,
+                        },
+                        "sampleCount": network.sample_count(),
+                        "referenceImpedance": network.reference_impedance().get(),
+                    }),
+                    network,
+                });
+            }
+            None => {
+                let network = build_analytic_stage(spec, ref_z, &active_grid)?;
+                stage_records.push(None);
+                stages.push(AssembledStageV1 {
+                    diagnostic: json!({
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "sampleCount": network.sample_count(),
+                        "referenceImpedance": network.reference_impedance().get(),
+                    }),
+                    network,
+                });
+            }
+        }
+    }
+
+    let dc_coverage = match measured_min_hz {
+        Some(first) if first > 0.0 => DcCoverageV1 {
+            measured: false,
+            source_frequency_hz: first,
+            stage_records,
+        },
+        _ => DcCoverageV1 {
+            measured: true,
+            source_frequency_hz: 0.0,
+            stage_records,
+        },
+    };
+    Ok((active_grid, stages, dc_coverage))
+}
+
 /// 1-based Touchstone port numbers for a canonical port-map name.
 fn net_port_map_indices(name: &str) -> [usize; 4] {
     if name == PORT_MAP_ADJACENT {
@@ -1323,32 +1432,64 @@ fn resolve_touchstone_channel_response_impl(
     let ref_z = SipiOhms::try_new(config.reference_impedance)
         .map_err(|_| invalid("reference impedance must be positive"))?;
 
-    let df = config.frequency_step_hz.unwrap_or(1.0 / (sample_count as f64 * dt));
-    let n_fft_float = 1.0 / (df * dt);
-    let n_fft = n_fft_float.round() as usize;
-    if (n_fft_float - n_fft as f64).abs() > 1e-6 || n_fft < 2 || n_fft % 2 != 0 {
-        return Err(invalid("frequency step and dt must yield an even integer FFT length"));
-    }
-    let last_bin = match config.frequency_max_hz {
-        Some(max_f) => {
-            let bin = (max_f / df).round() as usize;
-            bin.min(n_fft / 2)
-        }
-        None => n_fft / 2,
-    };
-    if last_bin == 0 {
-        return Err(invalid("maximum frequency must be greater than zero"));
-    }
+    let needs_simulation_grid = !use_idem_state_space
+        || config.stages.as_ref().is_some_and(|list| {
+            list.iter().any(|s| {
+                !matches!(
+                    s.kind.as_deref().unwrap_or("touchstone_file"),
+                    "touchstone_file" | "touchstone"
+                )
+            })
+        });
 
     let specs = stage_specs(&config)?;
-    // This entry point has no output directory, so a refused DC bin cannot be
-    // recorded: it becomes an ordinary error and the caller sees no artifacts.
-    let (_simulation_grid, stages, _dc_coverage) =
-        assemble_stages(&specs, base_dir, ref_z, df, last_bin).map_err(DirectRunError::from)?;
-    let stage_networks = stages
-        .into_iter()
-        .map(|stage| stage.network)
-        .collect::<Vec<_>>();
+    let stage_networks = if use_idem_state_space {
+        let fallback_grid = if needs_simulation_grid {
+            let df = config.frequency_step_hz.unwrap_or(1.0 / (sample_count as f64 * dt));
+            let n_fft_float = 1.0 / (df * dt);
+            let n_fft = n_fft_float.round() as usize;
+            if (n_fft_float - n_fft as f64).abs() > 1e-6 || n_fft < 2 || n_fft % 2 != 0 {
+                return Err(invalid("frequency step and dt must yield an even integer FFT length"));
+            }
+            let last_bin = match config.frequency_max_hz {
+                Some(max_f) => (max_f / df).round().min((n_fft / 2) as f64) as usize,
+                None => n_fft / 2,
+            };
+            if last_bin == 0 {
+                return Err(invalid("maximum frequency must be greater than zero"));
+            }
+            (0..=last_bin)
+                .map(|i| SipiHertz::try_new(i as f64 * df).unwrap())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let (_grid, stages, _dc) =
+            assemble_stages_raw_for_idem(&specs, base_dir, ref_z, &fallback_grid)?;
+        stages.into_iter().map(|s| s.network).collect::<Vec<_>>()
+    } else {
+        let df = config.frequency_step_hz.unwrap_or(1.0 / (sample_count as f64 * dt));
+        let n_fft_float = 1.0 / (df * dt);
+        let n_fft = n_fft_float.round() as usize;
+        if (n_fft_float - n_fft as f64).abs() > 1e-6 || n_fft < 2 || n_fft % 2 != 0 {
+            return Err(invalid("frequency step and dt must yield an even integer FFT length"));
+        }
+        let last_bin = match config.frequency_max_hz {
+            Some(max_f) => {
+                let bin = (max_f / df).round() as usize;
+                bin.min(n_fft / 2)
+            }
+            None => n_fft / 2,
+        };
+        if last_bin == 0 {
+            return Err(invalid("maximum frequency must be greater than zero"));
+        }
+        // This entry point has no output directory, so a refused DC bin cannot be
+        // recorded: it becomes an ordinary error and the caller sees no artifacts.
+        let (_simulation_grid, stages, _dc_coverage) =
+            assemble_stages(&specs, base_dir, ref_z, df, last_bin).map_err(DirectRunError::from)?;
+        stages.into_iter().map(|stage| stage.network).collect::<Vec<_>>()
+    };
 
     let cascaded_network = cascade_network_stages("total_cascaded_network", &stage_networks)
         .map_err(|e| invalid(format!("cascading network stages failed: {e}")))?;
@@ -1371,9 +1512,14 @@ fn resolve_touchstone_channel_response_impl(
         .map_err(|e| invalid(format!("calculating loaded transfer failed: {e}")))?;
 
     let kernel = if use_idem_state_space {
+        let power_scale = (config.load_impedance / config.source_impedance).sqrt();
+        let normalized_transfer = loaded_transfer
+            .iter()
+            .map(|&h| h / power_scale)
+            .collect::<Vec<_>>();
         let model = fit_delay_vf_scalar_v1(
             cascaded_network.frequencies(),
-            &loaded_transfer,
+            &normalized_transfer,
             &DelayVfConfigV1::default(),
         )
         .map_err(|e| invalid(format!("IdEM Delay-VF fit failed: {e:?}")))?;
@@ -1381,9 +1527,13 @@ fn resolve_touchstone_channel_response_impl(
             .impulse_length
             .map(|l| ((l / dt).round() as usize).clamp(64, 32768))
             .unwrap_or_else(|| sample_count.clamp(2048, 32768));
-        model
+        let mut k = model
             .foh_discrete_kernel(dt, max_len, 1.0e-8)
-            .map_err(|e| invalid(format!("IdEM FOH kernel synthesis failed: {e:?}")))?
+            .map_err(|e| invalid(format!("IdEM FOH kernel synthesis failed: {e:?}")))?;
+        for v in &mut k {
+            *v *= power_scale;
+        }
+        k
     } else {
         let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
         let (k, _) = spectrum_to_discrete_kernel(
@@ -1420,6 +1570,18 @@ pub fn run_channel_idem_state_space_json(
     input_file: &Path,
     output_dir: &Path,
 ) -> Result<DirectRunReport, DirectRunError> {
+    if let Ok(raw) = serde_json::from_slice::<Value>(bytes) {
+        if raw
+            .get("channel")
+            .and_then(|ch| ch.get("kind"))
+            .and_then(Value::as_str)
+            == Some("metallic_line")
+        {
+            return crate::physical_channel::run_channel_physical_idem_json(
+                bytes, input_file, output_dir,
+            );
+        }
+    }
     run_channel_touchstone_network_impl(bytes, input_file, output_dir, true)
 }
 
@@ -1477,40 +1639,77 @@ fn run_channel_touchstone_network_impl(
     let ref_z = SipiOhms::try_new(config.reference_impedance)
         .map_err(|_| invalid("reference impedance must be positive"))?;
 
-    // Determine simulation frequency grid parameters
-    let df = config.frequency_step_hz.unwrap_or(1.0 / (sample_count as f64 * dt));
-    let n_fft_float = 1.0 / (df * dt);
-    let n_fft = n_fft_float.round() as usize;
-    if (n_fft_float - n_fft as f64).abs() > 1e-6 || n_fft < 2 || n_fft % 2 != 0 {
-        return Err(invalid("frequency step and dt must yield an even integer FFT length"));
-    }
-    let last_bin = match config.frequency_max_hz {
-        Some(max_f) => {
-            let bin = (max_f / df).round() as usize;
-            bin.min(n_fft / 2)
-        }
-        None => n_fft / 2,
-    };
-    if last_bin == 0 {
-        return Err(invalid("maximum frequency must be greater than zero"));
-    }
+    // Determine simulation frequency grid parameters (pure Touchstone under
+    // idem-state-space-v1 operates directly on native measured frequency points
+    // without FFT grid coercion or Cartesian resampling).
+    let needs_simulation_grid = !use_idem_state_space
+        || config.stages.as_ref().is_some_and(|list| {
+            list.iter().any(|s| {
+                !matches!(
+                    s.kind.as_deref().unwrap_or("touchstone_file"),
+                    "touchstone_file" | "touchstone"
+                )
+            })
+        })
+        || config.aggressors.as_ref().is_some_and(|list| {
+            list.iter().any(|a| {
+                a.coupling_coeff.is_some()
+                    || (a.channel_content.is_none() && a.channel_file.is_none())
+            })
+        });
 
-    // Assemble stages: either explicitly given stages, or single touchstone file/content.
-    // File stages are resampled explicitly onto the simulation grid; the grid is
-    // truncated to the narrowest measured band instead of extrapolating.
     let specs = stage_specs(&config)?;
-    // A refused DC bin is not an ordinary input error: the run must stop before
-    // any waveform is produced, and `meta.json` must say what was refused. The
-    // output directory exists already (the CLI claimed it before this route),
-    // so the refusal record can be written there.
-    let (simulation_grid, assembled, dc_coverage) =
+    let (simulation_grid, assembled, dc_coverage) = if use_idem_state_space {
+        let fallback_grid = if needs_simulation_grid {
+            let df = config.frequency_step_hz.unwrap_or(1.0 / (sample_count as f64 * dt));
+            let n_fft_float = 1.0 / (df * dt);
+            let n_fft = n_fft_float.round() as usize;
+            if (n_fft_float - n_fft as f64).abs() > 1e-6 || n_fft < 2 || n_fft % 2 != 0 {
+                return Err(invalid("frequency step and dt must yield an even integer FFT length"));
+            }
+            let last_bin = match config.frequency_max_hz {
+                Some(max_f) => (max_f / df).round().min((n_fft / 2) as f64) as usize,
+                None => n_fft / 2,
+            };
+            if last_bin == 0 {
+                return Err(invalid("maximum frequency must be greater than zero"));
+            }
+            (0..=last_bin)
+                .map(|i| SipiHertz::try_new(i as f64 * df).unwrap())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        assemble_stages_raw_for_idem(&specs, base_dir, ref_z, &fallback_grid)?
+    } else {
+        let df = config.frequency_step_hz.unwrap_or(1.0 / (sample_count as f64 * dt));
+        let n_fft_float = 1.0 / (df * dt);
+        let n_fft = n_fft_float.round() as usize;
+        if (n_fft_float - n_fft as f64).abs() > 1e-6 || n_fft < 2 || n_fft % 2 != 0 {
+            return Err(invalid("frequency step and dt must yield an even integer FFT length"));
+        }
+        let last_bin = match config.frequency_max_hz {
+            Some(max_f) => {
+                let bin = (max_f / df).round() as usize;
+                bin.min(n_fft / 2)
+            }
+            None => n_fft / 2,
+        };
+        if last_bin == 0 {
+            return Err(invalid("maximum frequency must be greater than zero"));
+        }
+        // A refused DC bin is not an ordinary input error: the run must stop before
+        // any waveform is produced, and `meta.json` must say what was refused. The
+        // output directory exists already (the CLI claimed it before this route),
+        // so the refusal record can be written there.
         match assemble_stages(&specs, base_dir, ref_z, df, last_bin) {
             Ok(assembled) => assembled,
             Err(StageResampleErrorV1::DcRefused(refusal)) => {
                 return Err(refuse_dc_synthesis(output_dir, &refusal));
             }
             Err(StageResampleErrorV1::Other(error)) => return Err(error),
-        };
+        }
+    };
     let stage_diagnostics = assembled
         .iter()
         .map(|stage| stage.diagnostic.clone())
@@ -1558,9 +1757,14 @@ fn run_channel_touchstone_network_impl(
     // Single final FD-to-TD transformation (IFFT or IdEM Delay-VF + FOH state-space)
     let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
     let (kernel, kernel_metrics, idem_diagnostics) = if use_idem_state_space {
+        let power_scale = (config.load_impedance / config.source_impedance).sqrt();
+        let normalized_transfer = loaded_transfer
+            .iter()
+            .map(|&h| h / power_scale)
+            .collect::<Vec<_>>();
         let model = fit_delay_vf_scalar_v1(
             cascaded_network.frequencies(),
-            &loaded_transfer,
+            &normalized_transfer,
             &DelayVfConfigV1::default(),
         )
         .map_err(|e| invalid(format!("IdEM Delay-VF fit failed: {e:?}")))?;
@@ -1568,9 +1772,12 @@ fn run_channel_touchstone_network_impl(
             .impulse_length
             .map(|l| ((l / dt).round() as usize).clamp(64, 32768))
             .unwrap_or_else(|| sample_count.clamp(2048, 32768));
-        let k = model
+        let mut k = model
             .foh_discrete_kernel(dt, max_len, 1.0e-8)
             .map_err(|e| invalid(format!("IdEM FOH kernel synthesis failed: {e:?}")))?;
+        for v in &mut k {
+            *v *= power_scale;
+        }
 
         let mut peak_index = 0_usize;
         let mut peak_value = 0.0_f64;
@@ -1599,13 +1806,14 @@ fn run_channel_touchstone_network_impl(
         let diag = Some(json!({
             "order": model.metrics.order,
             "extracted_delay_s": model.delay_s,
-            "direct_term": model.direct_term,
-            "dc_gain": model.dc_gain(),
-            "rms_error": model.metrics.rms_error,
+            "direct_term": model.direct_term * power_scale,
+            "dc_gain": model.dc_gain() * power_scale,
+            "power_passivity_scale": power_scale,
+            "rms_error": model.metrics.rms_error * power_scale,
             "relative_rms_error": model.metrics.relative_rms_error,
-            "magnitude_rms_error": model.metrics.magnitude_rms_error,
-            "max_abs_error": model.metrics.max_abs_error,
-            "dc_abs_error": model.metrics.dc_abs_error,
+            "magnitude_rms_error": model.metrics.magnitude_rms_error * power_scale,
+            "max_abs_error": model.metrics.max_abs_error * power_scale,
+            "dc_abs_error": model.metrics.dc_abs_error.map(|e| e * power_scale),
             "max_passivity_gain": model.metrics.max_passivity_gain,
             "passivity_enforced": model.metrics.passivity_enforced,
             "passivity_iterations": model.metrics.passivity_iterations,
@@ -1651,14 +1859,44 @@ fn run_channel_touchstone_network_impl(
                 let xtalk_transfer = calculate_loaded_voltage_transfer(&xtalk_net, source_term, load_term)
                     .map_err(|e| invalid(format!("aggressor {} transfer calculation failed: {e:?}", agg.name)))?;
 
-                let (xtalk_kernel, _) = spectrum_to_discrete_kernel(
-                    xtalk_net.frequencies(),
-                    &xtalk_transfer,
-                    SipiSeconds::try_new(dt).unwrap(),
-                    config.apply_raised_cosine_window,
-                    impulse_len,
-                )
-                .map_err(|e| invalid(format!("aggressor {} IFFT failed: {e:?}", agg.name)))?;
+                let xtalk_kernel = if use_idem_state_space {
+                    let power_scale = (config.load_impedance / config.source_impedance).sqrt();
+                    let norm_xtalk = xtalk_transfer
+                        .iter()
+                        .map(|&h| h / power_scale)
+                        .collect::<Vec<_>>();
+                    let xtalk_model = fit_delay_vf_scalar_v1(
+                        xtalk_net.frequencies(),
+                        &norm_xtalk,
+                        &DelayVfConfigV1::default(),
+                    )
+                    .map_err(|e| {
+                        invalid(format!("aggressor {} IdEM Delay-VF fit failed: {e:?}", agg.name))
+                    })?;
+                    let max_len = config
+                        .impulse_length
+                        .map(|l| ((l / dt).round() as usize).clamp(64, 32768))
+                        .unwrap_or_else(|| sample_count.clamp(2048, 32768));
+                    let mut k = xtalk_model
+                        .foh_discrete_kernel(dt, max_len, 1.0e-8)
+                        .map_err(|e| {
+                            invalid(format!("aggressor {} IdEM FOH kernel failed: {e:?}", agg.name))
+                        })?;
+                    for v in &mut k {
+                        *v *= power_scale;
+                    }
+                    k
+                } else {
+                    let (k, _) = spectrum_to_discrete_kernel(
+                        xtalk_net.frequencies(),
+                        &xtalk_transfer,
+                        SipiSeconds::try_new(dt).unwrap(),
+                        config.apply_raised_cosine_window,
+                        impulse_len,
+                    )
+                    .map_err(|e| invalid(format!("aggressor {} IFFT failed: {e:?}", agg.name)))?;
+                    k
+                };
 
                 let xtalk_impulse_v_per_s = xtalk_kernel.iter().map(|&v| v / dt).collect::<Vec<_>>();
                 let agg_tx = crate::generate_aggressor_waveform(

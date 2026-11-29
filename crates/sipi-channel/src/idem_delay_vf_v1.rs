@@ -28,7 +28,7 @@ use faer::{Mat, linalg::solvers::SolveLstsq};
 use rustfft::{FftPlanner, num_complex::Complex};
 use sipi_types::Hertz;
 
-const DEFAULT_ORDERS: &[usize] = &[8, 12, 16, 20];
+const DEFAULT_ORDERS: &[usize] = &[8, 12, 16, 24, 36, 48, 64];
 const DEFAULT_VF_ITERATIONS: usize = 8;
 const DEFAULT_TARGET_RMS_ERROR: f64 = 1.0e-3;
 const DEFAULT_PASSIVITY_TOLERANCE: f64 = 1.0e-6;
@@ -423,7 +423,7 @@ pub fn fit_delay_vf_scalar_v1(
     if frequencies.len() < 4 || frequencies.len() != response.len() {
         return Err(DelayVfErrorV1::TooFewSamples);
     }
-    if config.orders.is_empty() || config.orders.iter().any(|&o| o < 2 || o > 64) {
+    if config.orders.is_empty() || config.orders.iter().any(|&o| o < 2 || o > 96) {
         return Err(DelayVfErrorV1::InvalidOrder);
     }
 
@@ -453,7 +453,65 @@ pub fn fit_delay_vf_scalar_v1(
         0.0
     };
 
-    // Quick delay bracket selection on the lowest order (3 VF iterations)
+    // Fast path: exact pure delay / flat gain (e.g. matched lossless thru/line)
+    if config.allow_direct_feedthrough {
+        let mut d_sum = 0.0_f64;
+        for (&f, &h) in freqs_hz.iter().zip(response) {
+            let ph = 2.0 * PI * f * tau_hf;
+            let tilde = h * Complex::new(ph.cos(), ph.sin());
+            d_sum += tilde.re;
+        }
+        let d_est = d_sum / freqs_hz.len() as f64;
+        let max_dev = freqs_hz
+            .iter()
+            .zip(response)
+            .map(|(&f, &h)| {
+                let ph = 2.0 * PI * f * tau_hf;
+                let tilde = h * Complex::new(ph.cos(), ph.sin());
+                (tilde - Complex::new(d_est, 0.0)).norm()
+            })
+            .fold(0.0_f64, f64::max);
+        let d_passive = if config.enforce_passivity {
+            d_est.clamp(-1.0, 1.0)
+        } else {
+            d_est
+        };
+        if max_dev <= 1.0e-7 && (!config.enforce_passivity || (d_est - d_passive).abs() <= 1.0e-7) {
+            let mut model = DelayVfModelV1 {
+                delay_s: tau_hf,
+                direct_term: d_passive,
+                real_poles: Vec::new(),
+                complex_pairs: Vec::new(),
+                metrics: DelayVfFitMetricsV1 {
+                    order: 0,
+                    extracted_delay_s: tau_hf,
+                    rms_error: 0.0,
+                    relative_rms_error: 0.0,
+                    magnitude_rms_error: 0.0,
+                    max_abs_error: 0.0,
+                    dc_abs_error: None,
+                    max_passivity_gain: d_passive.abs(),
+                    passivity_enforced: false,
+                    passivity_iterations: 0,
+                    causality_projection_applied: false,
+                    all_poles_strictly_stable: true,
+                },
+            };
+            model.metrics = compute_fit_metrics(
+                &model,
+                &freqs_hz,
+                response,
+                d_passive.abs(),
+                0,
+                false,
+            );
+            return Ok(model);
+        }
+    }
+
+    // Quick delay bracket selection on the lowest order (3 VF iterations).
+    // Includes slightly shorter tau candidates to avoid over-extracting delay
+    // when shunt termination capacitances contribute residual high-frequency phase.
     let tau_best = if tau_hf > 0.0 {
         let probe_order = config.orders[0].min(freqs_hz.len().saturating_sub(1)).max(2);
         let probe_cfg = DelayVfConfigV1 {
@@ -461,7 +519,7 @@ pub fn fit_delay_vf_scalar_v1(
             enforce_passivity: false,
             ..config.clone()
         };
-        let candidates = [tau_hf, tau_hf * 0.999, tau_hf * 0.996];
+        let candidates = [tau_hf, tau_hf * 0.999, tau_hf * 0.996, tau_hf * 0.992];
         let mut best_tau = tau_hf;
         let mut best_err = f64::INFINITY;
         for &tau in &candidates {
@@ -480,10 +538,15 @@ pub fn fit_delay_vf_scalar_v1(
     };
 
     // Step 2: Adaptive-order complex Delay-VF fit at `tau_best`
+    let non_causal_hint = config.allow_causal_min_phase_projection
+        && looks_non_causal_zero_phase(&freqs_hz, response, tau_hf);
     let mut best_model: Option<DelayVfModelV1> = None;
     for &order in &config.orders {
         if order >= freqs_hz.len() {
             continue;
+        }
+        if non_causal_hint && order > 16 && best_model.is_some() {
+            break;
         }
         if let Ok(candidate) =
             fit_single_order_and_delay(&freqs_hz, response, omega_scale, order, tau_best, config)
@@ -606,8 +669,17 @@ fn fit_causal_min_phase_projection(
         h_mp.push(c.exp());
     }
 
-    // Fit strictly proper part (h_mp - d_asymp) with log-spaced strictly-stable real poles
-    let order = config.orders.iter().copied().min().unwrap_or(10).clamp(6, 12);
+    // Fit strictly proper part (h_mp - d_asymp) using Relaxed Vector Fitting
+    // pole relocation while keeping the passive high-frequency asymptote fixed at `d_asymp`.
+    let order = config
+        .orders
+        .iter()
+        .copied()
+        .find(|&o| o >= 12)
+        .or_else(|| config.orders.last().copied())
+        .unwrap_or(12)
+        .clamp(8, 16)
+        .min(n_freq.saturating_sub(1));
     let s_norm: Vec<Complex<f64>> = freqs_hz
         .iter()
         .map(|&f| Complex::new(0.0, 2.0 * PI * f / omega_scale))
@@ -628,17 +700,27 @@ fn fit_causal_min_phase_projection(
         })
         .collect();
 
-    let poles: Vec<NormPole> = (0..order)
+    let mut poles: Vec<NormPole> = (0..order)
         .map(|i| {
             let frac = if order == 1 {
                 0.5
             } else {
                 i as f64 / (order - 1) as f64
             };
-            let mag = 2.0e-3 * (3.0 / 2.0e-3_f64).powf(frac);
+            let mag = 1.0e-3 * (5.0 / 1.0e-3_f64).powf(frac);
             NormPole::Real(-mag)
         })
         .collect();
+
+    for _ in 0..config.vf_iterations {
+        if let Ok(next_poles) =
+            relocate_poles_relaxed(&s_norm, &target_proper, &weights, &poles, false)
+        {
+            poles = next_poles;
+        } else {
+            break;
+        }
+    }
 
     let (_, mut coeffs) = solve_residues_real(&s_norm, &target_proper, &weights, &poles, false)?;
     let mut d = d_asymp;
@@ -710,6 +792,16 @@ fn interp_monotone(xs: &[f64], ys: &[f64], x: f64, left: f64, right: f64) -> f64
 }
 
 /// Estimate causal asymptotic high-frequency propagation delay `tau_hf >= 0`.
+///
+/// Uses a two-stage aliasing-safe estimator that works identically on uniform
+/// and non-uniform frequency grids (including coarse high-frequency bands where
+/// `2*pi*df*tau > pi` would alias naive sequential phase unwrapping):
+/// 1. Phase-only coherent matched filter `|sum_k (H_k/|H_k|) * exp(+j*w_k*tau)|`
+///    scanned across `[0, min(0.5/min_df, 256/f_max)]`, compared against the
+///    sequential-unwrap slope candidate (which covers arbitrarily long uniform
+///    lines beyond `256` wavelengths).
+/// 2. Residual phase unwrapping on `H_k * exp(+j*w_k*tau_coarse)` over the
+///    upper half-band `[0.5*f_max, f_max]` to refine `tau_hf` to sub-ps precision.
 fn estimate_asymptotic_delay_s(freqs_hz: &[f64], response: &[Complex<f64>]) -> f64 {
     let peak_mag = response
         .iter()
@@ -719,60 +811,144 @@ fn estimate_asymptotic_delay_s(freqs_hz: &[f64], response: &[Complex<f64>]) -> f
         return 0.0;
     }
 
+    let mut valid_f = Vec::with_capacity(freqs_hz.len());
     let mut omegas = Vec::with_capacity(freqs_hz.len());
-    let mut phases = Vec::with_capacity(freqs_hz.len());
-    let mut prev_phase: Option<f64> = None;
+    let mut unit_phasors = Vec::with_capacity(freqs_hz.len());
 
     for (&f, &h) in freqs_hz.iter().zip(response) {
-        if h.norm() < 1.0e-4 * peak_mag {
+        let mag = h.norm();
+        if mag < 1.0e-4 * peak_mag {
             continue;
         }
-        let raw = h.im.atan2(h.re);
-        let unwrapped = if let Some(prev) = prev_phase {
-            let mut delta = raw - prev;
-            while delta > PI {
-                delta -= 2.0 * PI;
-            }
-            while delta < -PI {
-                delta += 2.0 * PI;
-            }
-            prev + delta
-        } else {
-            raw
-        };
-        prev_phase = Some(unwrapped);
+        valid_f.push(f);
         omegas.push(2.0 * PI * f);
-        phases.push(unwrapped);
+        unit_phasors.push(Complex::new(h.re / mag, h.im / mag));
     }
 
     if omegas.len() < 4 {
         return 0.0;
     }
 
+    let f_max = *valid_f.last().unwrap();
+    if f_max <= 0.0 {
+        return 0.0;
+    }
+
+    // Helper: coherent high-band phase alignment score for a candidate delay `tau`
     let f_max_omega = *omegas.last().unwrap();
-    let start_idx = omegas
+    let hi_start = omegas
         .iter()
         .position(|&w| w >= 0.5 * f_max_omega)
         .unwrap_or(omegas.len() / 2)
         .min(omegas.len().saturating_sub(3));
 
-    let slice_w = &omegas[start_idx..];
-    let slice_p = &phases[start_idx..];
-    let n = slice_w.len() as f64;
-    let mean_w = slice_w.iter().sum::<f64>() / n;
-    let mean_p = slice_p.iter().sum::<f64>() / n;
+    let coherent_score = |tau: f64, slice_start: usize, stride: usize| -> f64 {
+        let mut sum_re = 0.0_f64;
+        let mut sum_im = 0.0_f64;
+        let mut count = 0_usize;
+        let mut idx = slice_start;
+        while idx < omegas.len() {
+            let ph = omegas[idx] * tau;
+            let (s, c) = ph.sin_cos();
+            let u = unit_phasors[idx];
+            sum_re += u.re * c - u.im * s;
+            sum_im += u.re * s + u.im * c;
+            count += 1;
+            idx += stride;
+        }
+        if count == 0 {
+            0.0
+        } else {
+            (sum_re * sum_re + sum_im * sum_im).sqrt() / count as f64
+        }
+    };
 
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
-    for (&w, &p) in slice_w.iter().zip(slice_p) {
-        let dw = w - mean_w;
-        num += dw * (p - mean_p);
-        den += dw * dw;
+    // Helper: residual-unwrap slope refinement around a coarse delay `tau_coarse`
+    let refine_residual = |tau_coarse: f64| -> f64 {
+        let mut prev_phase: Option<f64> = None;
+        let mut res_phases = Vec::with_capacity(omegas.len() - hi_start);
+        for (&w, &u) in omegas[hi_start..].iter().zip(&unit_phasors[hi_start..]) {
+            let ph = w * tau_coarse;
+            let (s, c) = ph.sin_cos();
+            let r_re = u.re * c - u.im * s;
+            let r_im = u.re * s + u.im * c;
+            let raw = r_im.atan2(r_re);
+            let unwrapped = if let Some(prev) = prev_phase {
+                let mut delta = raw - prev;
+                while delta > PI {
+                    delta -= 2.0 * PI;
+                }
+                while delta < -PI {
+                    delta += 2.0 * PI;
+                }
+                prev + delta
+            } else {
+                raw
+            };
+            prev_phase = Some(unwrapped);
+            res_phases.push(unwrapped);
+        }
+
+        let slice_w = &omegas[hi_start..];
+        let n = slice_w.len() as f64;
+        let mean_w = slice_w.iter().sum::<f64>() / n;
+        let mean_p = res_phases.iter().sum::<f64>() / n;
+
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for (&w, &p) in slice_w.iter().zip(&res_phases) {
+            let dw = w - mean_w;
+            num += dw * (p - mean_p);
+            den += dw * dw;
+        }
+        if den <= 1.0e-30 {
+            tau_coarse.max(0.0)
+        } else {
+            (tau_coarse - num / den).max(0.0)
+        }
+    };
+
+    // Candidate A: classic sequential-unwrap high-band slope (handles arbitrarily
+    // long uniform lines when df < 1/(2*tau)).
+    let tau_seq = refine_residual(0.0);
+
+    // Candidate B: aliasing-safe phase-only coherent matched filter across all
+    // frequency points (including dense low-frequency segments of non-uniform grids).
+    let mut min_df = f_max;
+    for w in valid_f.windows(2) {
+        let df = w[1] - w[0];
+        if df > 1.0e-9 * f_max && df < min_df {
+            min_df = df;
+        }
     }
-    if den <= 1.0e-30 {
-        return 0.0;
+    let tau_scan_max = (0.5 / min_df).min(256.0 / f_max);
+    let dt_scan = 1.0 / (8.0 * f_max);
+    let n_steps = ((tau_scan_max / dt_scan).ceil() as usize).clamp(16, 2048);
+    let stride = (omegas.len() / 128).max(1);
+
+    let mut best_scan_tau = 0.0_f64;
+    let mut best_scan_score = -1.0_f64;
+    for step in 0..=n_steps {
+        let tau = step as f64 * dt_scan;
+        let sc = coherent_score(tau, 0, stride);
+        if sc > best_scan_score {
+            best_scan_score = sc;
+            best_scan_tau = tau;
+        }
     }
-    let tau_hf = (-num / den).max(0.0);
+    let tau_mf = refine_residual(best_scan_tau);
+
+    // Prefer classic high-band unwrapped slope when unaliased; switch to the
+    // coherent matched-filter candidate whenever sequential unwrapping aliased
+    // (for example, coarse high-band steps where 2*pi*df*tau > pi).
+    let score_seq = 0.5 * coherent_score(tau_seq, 0, 1) + 0.5 * coherent_score(tau_seq, hi_start, 1);
+    let score_mf = 0.5 * coherent_score(tau_mf, 0, 1) + 0.5 * coherent_score(tau_mf, hi_start, 1);
+    let tau_hf = if score_mf > score_seq + 0.15 {
+        tau_mf
+    } else {
+        tau_seq
+    };
+
     let total_cycles = tau_hf * (*freqs_hz.last().unwrap());
     if total_cycles < 0.15 {
         0.0
@@ -974,7 +1150,7 @@ fn initial_norm_poles(order: usize, freqs_hz: &[f64]) -> Vec<NormPole> {
     let w_low = (f_min_pos / f_max).clamp(1.0e-4, 0.2);
 
     let n_real = if order >= 4 {
-        let base = (order / 3).max(2);
+        let base = (order / 3).clamp(2, 4);
         if (order - base) % 2 == 1 {
             base + 1
         } else {
@@ -1361,6 +1537,13 @@ fn enforce_passivity_norm(
         }
         for k in 1..=200 {
             probe(10.0 * (100.0_f64).powf(k as f64 / 200.0));
+        }
+        for &pole in poles {
+            if let NormPole::ComplexPair(a, b) = pole {
+                for offset in [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0] {
+                    probe((b + offset * a.abs()).max(0.0));
+                }
+            }
         }
 
         if violations.is_empty() {

@@ -300,7 +300,10 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
         &["channel_impulse_v_per_v"],
         &[impulse],
     )?;
-    if mode == ChannelPolicyMode::PhysicalVoltage {
+    if mode == ChannelPolicyMode::PhysicalVoltage
+        || (mode == ChannelPolicyMode::IdemStateSpace
+            && report.output.arrays.contains_key("physical_channel_frequency_hz"))
+    {
         let frequency = array(&report, "physical_channel_frequency_hz")?;
         let names = [
             "physical_channel_voltage_re",

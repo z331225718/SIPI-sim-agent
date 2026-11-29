@@ -1666,6 +1666,299 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long { 1 }
         }
     }
 
+    #[test]
+    fn idem_state_space_policy_covers_metallic_line_physical_matrix() {
+        let root = Temp::new();
+        let base_template: Value =
+            serde_json::from_slice(include_bytes!("../../../examples/channel-native/metallic-line.json"))
+                .unwrap();
+
+        let cases: &[(&str, Value)] = &[
+            (
+                "matched_legacy",
+                serde_json::json!({
+                    "skinEffectResistanceOhmPerM": 0.0,
+                    "dcResistanceOhmPerM": 0.0,
+                    "lossTangent": 0.0,
+                    "sourceCapacitanceF": 0.0,
+                    "loadCapacitanceF": 0.0,
+                    "propagationVelocityMPerS": 200.0e6,
+                    "applyRaisedCosineWindow": false
+                }),
+            ),
+            (
+                "mismatched_legacy",
+                serde_json::json!({
+                    "skinEffectResistanceOhmPerM": 0.0,
+                    "dcResistanceOhmPerM": 0.0,
+                    "lossTangent": 0.0,
+                    "characteristicImpedance": 85.0,
+                    "sourceImpedance": 35.0,
+                    "loadImpedance": 90.0,
+                    "sourceCapacitanceF": 0.0,
+                    "loadCapacitanceF": 0.0,
+                    "propagationVelocityMPerS": 200.0e6,
+                    "applyRaisedCosineWindow": false
+                }),
+            ),
+            (
+                "both_cap",
+                serde_json::json!({
+                    "skinEffectResistanceOhmPerM": 0.0,
+                    "dcResistanceOhmPerM": 0.0,
+                    "lossTangent": 0.0,
+                    "sourceCapacitanceF": 0.2e-12,
+                    "loadCapacitanceF": 0.2e-12,
+                    "propagationVelocityMPerS": 200.0e6,
+                    "applyRaisedCosineWindow": false
+                }),
+            ),
+            (
+                "lossy_metallic",
+                serde_json::json!({
+                    "skinEffectResistanceOhmPerM": 1.452,
+                    "dcResistanceOhmPerM": 0.1876,
+                    "lossTangent": 0.02,
+                    "sourceCapacitanceF": 0.2e-12,
+                    "loadCapacitanceF": 0.2e-12,
+                    "propagationVelocityMPerS": 201.0e6,
+                    "applyRaisedCosineWindow": true
+                }),
+            ),
+        ];
+
+        for (name, overrides) in cases {
+            let mut req = base_template.clone();
+            req["runId"] = serde_json::json!(format!("idem-matrix-{name}"));
+            req["timebase"]["nbits"] = serde_json::json!(64);
+            req["pattern"] = serde_json::json!({
+                "kind": "explicit_bits",
+                "bit_count": 64,
+                "bits": [
+                    0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+                    0,1,0,1,0,1,0,1, 0,1,0,1,0,1,0,1,
+                    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+                    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+                ]
+            });
+            let ch = req["channel"]["value"].as_object_mut().unwrap();
+            for (k, v) in overrides.as_object().unwrap() {
+                ch.insert(k.clone(), v.clone());
+            }
+
+            let req_path = root.0.join(format!("req_{name}.json"));
+            let out_dir = root.0.join(format!("out_{name}"));
+            fs::write(&req_path, serde_json::to_vec_pretty(&req).unwrap()).unwrap();
+            let sim = cli(&[
+                "channel",
+                "simulate",
+                req_path.to_str().unwrap(),
+                "--output-dir",
+                out_dir.to_str().unwrap(),
+                "--channel-policy",
+                "idem-state-space-v1",
+            ]);
+            assert!(sim.status.success(), "case {name} failed: {sim:?}");
+
+            let meta: Value =
+                serde_json::from_slice(&fs::read(out_dir.join("meta.json")).unwrap()).unwrap();
+            let pc = &meta["diagnostics"]["physical_channel"];
+            assert_eq!(pc["policy"], "idem-state-space-v1");
+            let idem = &pc["idem_delay_vf"];
+            assert_eq!(idem["all_poles_strictly_stable"], true);
+            assert!(
+                idem["max_passivity_gain"].as_f64().unwrap() <= 1.0 + 1.0e-6,
+                "case {name} violated thermodynamic passivity: {}",
+                idem["max_passivity_gain"]
+            );
+            let dc_gain = idem["dc_gain"].as_f64().unwrap();
+            let expected_dc = if *name == "mismatched_legacy" {
+                2.0 * 90.0 / (35.0 + 90.0)
+            } else if *name == "lossy_metallic" {
+                2.0 * 100.0 / (100.0 + 0.1876 * 0.05 + 100.0)
+            } else {
+                1.0
+            };
+            assert!(
+                (dc_gain - expected_dc).abs() < 1.0e-2,
+                "case {name} DC gain mismatch: got {dc_gain}, expected {expected_dc}"
+            );
+        }
+    }
+
+    #[test]
+    fn idem_state_space_policy_runs_non_dc_nonuniform_s4p_pam4_long_delay_with_eq_and_eye() {
+        let root = Temp::new();
+
+        // Build a physically causal 4-port differential Touchstone (.s4p) on a
+        // NON-UNIFORM frequency grid starting at 100 MHz (NO DC!) up to 40 GHz,
+        // with 1.50 ns propagation delay (= 2400 samples at dt=0.625 ps, exceeding
+        // the old 2048-sample PAM4 lock ceiling).
+        let tau_s = 1.50e-9_f64;
+        let mut freqs_ghz = Vec::new();
+        // Dense low band: 0.10..2.00 GHz (step 0.10 GHz)
+        for i in 1..=20 {
+            freqs_ghz.push(i as f64 * 0.10);
+        }
+        // Medium band: 2.25..10.00 GHz (step 0.25 GHz)
+        for i in 9..=40 {
+            freqs_ghz.push(i as f64 * 0.25);
+        }
+        // High band: 10.50..40.00 GHz (step 0.50 GHz)
+        for i in 21..=80 {
+            freqs_ghz.push(i as f64 * 0.50);
+        }
+
+        let mut s4p = String::from("! Causal non-DC non-uniform 4-port differential channel\n# GHz S RI R 50\n");
+        let f_ref = 10.0e9_f64;
+        for &f_ghz in &freqs_ghz {
+            let f_hz = f_ghz * 1.0e9;
+            let omega = 2.0 * std::f64::consts::PI * f_hz;
+            // Causal skin-effect propagation: exp(-alpha*(1+j)*sqrt(f/f_ref) - j*omega*tau)
+            let alpha_s = 0.22 * (f_hz / f_ref).sqrt();
+            let decay = (-alpha_s).exp();
+            let phase = -(omega * tau_s + alpha_s);
+            let s21_re = decay * phase.cos();
+            let s21_im = decay * phase.sin();
+            // Uncoupled differential pair (standard port map: 1->2, 3->4)
+            s4p.push_str(&format!(
+                "{f_ghz:.6} 0.0 0.0 {s21_re:.10} {s21_im:.10} 0.0 0.0 0.0 0.0\n\
+                 {s21_re:.10} {s21_im:.10} 0.0 0.0 0.0 0.0 0.0 0.0\n\
+                 0.0 0.0 0.0 0.0 0.0 0.0 {s21_re:.10} {s21_im:.10}\n\
+                 0.0 0.0 0.0 0.0 {s21_re:.10} {s21_im:.10} 0.0 0.0\n"
+            ));
+        }
+        let s4p_path = root.0.join("causal_nodc_nonuniform_1p5ns.s4p");
+        fs::write(&s4p_path, &s4p).unwrap();
+
+        let req_path = root.0.join("gate2_pam4_s4p.json");
+        let req = serde_json::json!({
+            "schema": "pybert.simulation.v1",
+            "runId": "gate2-nodc-nonuniform-s4p-pam4",
+            "modulation": "pam4",
+            "pattern": {"kind": "prbs", "order": 9, "seed": 17},
+            "timebase": {
+                "sampleInterval": 0.625e-12,
+                "samplesPerUi": 32,
+                "dataRate": 50.0e9,
+                "nbits": 1024
+            },
+            "channel": {
+                "kind": "touchstone",
+                "value": {
+                    "filePath": s4p_path.to_str().unwrap(),
+                    "portMap": "standard",
+                    "referenceImpedance": 50.0,
+                    "sourceImpedance": 50.0,
+                    "sourceCapacitanceF": 0.0,
+                    "loadImpedance": 50.0,
+                    "loadCapacitanceF": 0.05e-12,
+                    "applyRaisedCosineWindow": false
+                }
+            },
+            "tx": {
+                "amplitude": 0.6,
+                "ffe": {"enabled": true, "weights": [-0.05, 0.90, -0.05], "cursorPosition": 1},
+                "additiveNoise": null,
+                "periodicNoise": null
+            },
+            "rx": {
+                "nativeCtleEnabled": true,
+                "ctle": {
+                    "bandwidth": 25.0e9,
+                    "peakFrequency": 12.5e9,
+                    "peakMagnitudeDb": 3.0
+                },
+                "ffe": {"enabled": true, "weights": [0.0, 1.0, 0.0], "cursorPosition": 1},
+                "dfeTaps": 2,
+                "dfe": {
+                    "gain": 0.05,
+                    "decisionScaler": 0.4,
+                    "deltaT": 1.0e-13,
+                    "alpha": 0.01,
+                    "bandwidth": 25.0e9,
+                    "ideal": false,
+                    "useAgc": false,
+                    "nLockAve": 10,
+                    "relLockTol": 0.1,
+                    "lockSustain": 5,
+                    "nAve": 10,
+                    "agcNAve": 10
+                },
+                "viterbiEnabled": false,
+                "viterbi": null
+            },
+            "analysis": {
+                "statisticalEye": null,
+                "includeJitter": false,
+                "includeBathtub": false,
+                "berEyeBits": null,
+                "jitterEyeUis": null,
+                "jitterRelThresh": null
+            },
+            "limits": {
+                "maxTotalSamples": 262144,
+                "maxMemoryBytes": 268435456,
+                "maxDistributionStates": 200000
+            },
+            "externalModels": [],
+            "legacyOptions": {}
+        });
+        fs::write(&req_path, serde_json::to_vec_pretty(&req).unwrap()).unwrap();
+
+        let out_dir = root.0.join("gate2_pam4_out");
+        let sim = cli(&[
+            "channel",
+            "simulate",
+            req_path.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--channel-policy",
+            "idem-state-space-v1",
+        ]);
+        assert!(sim.status.success(), "{sim:?}");
+
+        let meta: Value =
+            serde_json::from_slice(&fs::read(out_dir.join("meta.json")).unwrap()).unwrap();
+        let tn = &meta["diagnostics"]["touchstone_network"];
+        assert_eq!(tn["policy"], "idem-state-space-v1");
+        // Verify raw non-DC, non-uniform grid was preserved with zero Cartesian resampling
+        assert_eq!(tn["frequency_grid_coverage"]["has_dc"], false);
+        assert_eq!(tn["frequency_grid_coverage"]["is_uniform"], false);
+
+        let idem = &tn["idem_delay_vf"];
+        assert_eq!(idem["all_poles_strictly_stable"], true);
+        assert!(idem["max_passivity_gain"].as_f64().unwrap() <= 1.0 + 1.0e-6);
+        let tau_fit = idem["extracted_delay_s"].as_f64().unwrap();
+        assert!(
+            (tau_fit - tau_s).abs() < 0.05e-9,
+            "expected ~1.50 ns extracted delay, got {:.3} ns",
+            tau_fit * 1.0e9
+        );
+        assert!(
+            idem["rms_error"].as_f64().unwrap() < 5.0e-3,
+            "IdEM fit rms_error too high on non-DC non-uniform S4P: {}",
+            idem["rms_error"]
+        );
+
+        // Verify PAM4 eye locked cleanly across 2400-sample (>2048) delay with valid IEEE RLM
+        let metrics = &meta["backend_metadata"]["metrics"];
+        let rlm = metrics["pam4_rlm"].as_f64().unwrap();
+        let worst_eh = metrics["pam4_eye_height_worst_v"].as_f64().unwrap();
+        eprintln!(
+            "[Gate 2 Non-DC Non-Uniform S4P PAM4] tau={:.3} ns, rms={:.3e}, dc_extrap={:.4}, RLM={:.4}, worst_eh={:.4} V",
+            tau_fit * 1.0e9,
+            idem["rms_error"].as_f64().unwrap(),
+            idem["dc_gain"].as_f64().unwrap(),
+            rlm,
+            worst_eh
+        );
+        assert!(rlm > 0.85 && rlm <= 1.0, "unexpected PAM4 RLM: {rlm}");
+        assert!(worst_eh > 0.05, "expected open PAM4 eye after EQ, got {worst_eh}");
+        assert!(out_dir.join("eye-metrics.csv").is_file());
+        assert!(out_dir.join("receipt.json").is_file());
+    }
+
     fn dd4_wave_extend(wave: &mut Vec<f64>, val: f64, count: usize) {
         wave.extend(std::iter::repeat_n(val, count));
     }
