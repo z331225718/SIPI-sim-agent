@@ -17,12 +17,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sipi_channel::{
-    PortMapV1, TerminationParamsV1, TwoPortSpectrumV1, assess_frequency_grid_coverage,
-    calculate_loaded_voltage_transfer, cascade_network_stages,
+    DelayVfConfigV1, KernelMetricsV1, PortMapV1, TerminationParamsV1, TwoPortSpectrumV1,
+    assess_frequency_grid_coverage, calculate_loaded_voltage_transfer, cascade_network_stages,
     create_analytic_coupled_crosstalk_network, create_analytic_delay_network,
     create_analytic_mismatched_line_network, create_analytic_thru_network,
-    evaluate_sampled_passivity, evaluate_sampled_reciprocity, four_port_to_differential_two_port,
-    parse_touchstone_2port, parse_touchstone_4port, spectrum_to_discrete_kernel,
+    evaluate_sampled_passivity, evaluate_sampled_reciprocity, fit_delay_vf_scalar_v1,
+    four_port_to_differential_two_port, parse_touchstone_2port, parse_touchstone_4port,
+    spectrum_to_discrete_kernel,
 };
 use sipi_types::{Hertz as SipiHertz, Ohms as SipiOhms, Seconds as SipiSeconds};
 
@@ -39,6 +40,7 @@ use crate::{
 const MAX_PHASE_STEP_DEG: f64 = 10.0;
 
 pub const TOUCHSTONE_CHANNEL_POLICY_V1: &str = "touchstone-network-v1";
+pub const IDEM_STATE_SPACE_POLICY_V1: &str = "idem-state-space-v1";
 pub const TOUCHSTONE_RESULT_SCHEMA_V1: &str = "sipi.channel.touchstone-result.v1";
 
 fn invalid(message: impl Into<String>) -> DirectRunError {
@@ -1261,6 +1263,22 @@ pub fn resolve_touchstone_channel_response(
     bytes: &[u8],
     base_dir: &Path,
 ) -> Result<ChannelResponseV1, DirectRunError> {
+    resolve_touchstone_channel_response_impl(bytes, base_dir, false)
+}
+
+/// Resolve a Touchstone/cascade channel specification via Delay-VF + FOH state-space.
+pub fn resolve_idem_state_space_channel_response(
+    bytes: &[u8],
+    base_dir: &Path,
+) -> Result<ChannelResponseV1, DirectRunError> {
+    resolve_touchstone_channel_response_impl(bytes, base_dir, true)
+}
+
+fn resolve_touchstone_channel_response_impl(
+    bytes: &[u8],
+    base_dir: &Path,
+    use_idem_state_space: bool,
+) -> Result<ChannelResponseV1, DirectRunError> {
     let input: SimulationInputV1 =
         serde_json::from_slice(bytes).map_err(|error| DirectRunError::Json(error.to_string()))?;
     input.validate().map_err(NativeSimulationError::from)?;
@@ -1352,15 +1370,32 @@ pub fn resolve_touchstone_channel_response(
     let loaded_transfer = calculate_loaded_voltage_transfer(&cascaded_network, source_term, load_term)
         .map_err(|e| invalid(format!("calculating loaded transfer failed: {e}")))?;
 
-    let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
-    let (kernel, _) = spectrum_to_discrete_kernel(
-        cascaded_network.frequencies(),
-        &loaded_transfer,
-        SipiSeconds::try_new(dt).unwrap(),
-        config.apply_raised_cosine_window,
-        impulse_len,
-    )
-    .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e}")))?;
+    let kernel = if use_idem_state_space {
+        let model = fit_delay_vf_scalar_v1(
+            cascaded_network.frequencies(),
+            &loaded_transfer,
+            &DelayVfConfigV1::default(),
+        )
+        .map_err(|e| invalid(format!("IdEM Delay-VF fit failed: {e:?}")))?;
+        let max_len = config
+            .impulse_length
+            .map(|l| ((l / dt).round() as usize).clamp(64, 32768))
+            .unwrap_or_else(|| sample_count.clamp(2048, 32768));
+        model
+            .foh_discrete_kernel(dt, max_len, 1.0e-8)
+            .map_err(|e| invalid(format!("IdEM FOH kernel synthesis failed: {e:?}")))?
+    } else {
+        let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
+        let (k, _) = spectrum_to_discrete_kernel(
+            cascaded_network.frequencies(),
+            &loaded_transfer,
+            SipiSeconds::try_new(dt).unwrap(),
+            config.apply_raised_cosine_window,
+            impulse_len,
+        )
+        .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e}")))?;
+        k
+    };
 
     let impulse_v_per_s = kernel.iter().map(|&v| v / dt).collect::<Vec<_>>();
 
@@ -1376,6 +1411,23 @@ pub fn run_channel_touchstone_network_json(
     bytes: &[u8],
     input_file: &Path,
     output_dir: &Path,
+) -> Result<DirectRunReport, DirectRunError> {
+    run_channel_touchstone_network_impl(bytes, input_file, output_dir, false)
+}
+
+pub fn run_channel_idem_state_space_json(
+    bytes: &[u8],
+    input_file: &Path,
+    output_dir: &Path,
+) -> Result<DirectRunReport, DirectRunError> {
+    run_channel_touchstone_network_impl(bytes, input_file, output_dir, true)
+}
+
+fn run_channel_touchstone_network_impl(
+    bytes: &[u8],
+    input_file: &Path,
+    output_dir: &Path,
+    use_idem_state_space: bool,
 ) -> Result<DirectRunReport, DirectRunError> {
     let _: SimulationInputV1 =
         serde_json::from_slice(bytes).map_err(|error| DirectRunError::Json(error.to_string()))?;
@@ -1503,16 +1555,76 @@ pub fn run_channel_touchstone_network_json(
     let loaded_transfer = calculate_loaded_voltage_transfer(&cascaded_network, source_term, load_term)
         .map_err(|e| invalid(format!("calculating loaded transfer failed: {e}")))?;
 
-    // Single final FD-to-TD transformation
+    // Single final FD-to-TD transformation (IFFT or IdEM Delay-VF + FOH state-space)
     let impulse_len = config.impulse_length.map(|l| SipiSeconds::try_new(l).unwrap());
-    let (kernel, kernel_metrics) = spectrum_to_discrete_kernel(
-        cascaded_network.frequencies(),
-        &loaded_transfer,
-        SipiSeconds::try_new(dt).unwrap(),
-        config.apply_raised_cosine_window,
-        impulse_len,
-    )
-    .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e}")))?;
+    let (kernel, kernel_metrics, idem_diagnostics) = if use_idem_state_space {
+        let model = fit_delay_vf_scalar_v1(
+            cascaded_network.frequencies(),
+            &loaded_transfer,
+            &DelayVfConfigV1::default(),
+        )
+        .map_err(|e| invalid(format!("IdEM Delay-VF fit failed: {e:?}")))?;
+        let max_len = config
+            .impulse_length
+            .map(|l| ((l / dt).round() as usize).clamp(64, 32768))
+            .unwrap_or_else(|| sample_count.clamp(2048, 32768));
+        let k = model
+            .foh_discrete_kernel(dt, max_len, 1.0e-8)
+            .map_err(|e| invalid(format!("IdEM FOH kernel synthesis failed: {e:?}")))?;
+
+        let mut peak_index = 0_usize;
+        let mut peak_value = 0.0_f64;
+        let mut total_energy = 0.0_f64;
+        for (idx, &v) in k.iter().enumerate() {
+            total_energy += v * v;
+            if v.abs() > peak_value.abs() {
+                peak_value = v;
+                peak_index = idx;
+            }
+        }
+        let tail_start = (k.len() * 9) / 10;
+        let tail_energy: f64 = k[tail_start..].iter().map(|v| v * v).sum();
+        let metrics = KernelMetricsV1 {
+            peak_index,
+            peak_time_s: peak_index as f64 * dt,
+            peak_value,
+            total_energy,
+            tail_energy_ratio: if total_energy > 0.0 {
+                tail_energy / total_energy
+            } else {
+                0.0
+            },
+            precursor_energy_ratio: 0.0,
+        };
+        let diag = Some(json!({
+            "order": model.metrics.order,
+            "extracted_delay_s": model.delay_s,
+            "direct_term": model.direct_term,
+            "dc_gain": model.dc_gain(),
+            "rms_error": model.metrics.rms_error,
+            "relative_rms_error": model.metrics.relative_rms_error,
+            "magnitude_rms_error": model.metrics.magnitude_rms_error,
+            "max_abs_error": model.metrics.max_abs_error,
+            "dc_abs_error": model.metrics.dc_abs_error,
+            "max_passivity_gain": model.metrics.max_passivity_gain,
+            "passivity_enforced": model.metrics.passivity_enforced,
+            "passivity_iterations": model.metrics.passivity_iterations,
+            "causality_projection_applied": model.metrics.causality_projection_applied,
+            "all_poles_strictly_stable": model.metrics.all_poles_strictly_stable,
+            "kernel_samples": k.len(),
+        }));
+        (k, metrics, diag)
+    } else {
+        let (k, km) = spectrum_to_discrete_kernel(
+            cascaded_network.frequencies(),
+            &loaded_transfer,
+            SipiSeconds::try_new(dt).unwrap(),
+            config.apply_raised_cosine_window,
+            impulse_len,
+        )
+        .map_err(|e| invalid(format!("spectrum to kernel IFFT failed: {e}")))?;
+        (k, km, None)
+    };
 
     let impulse_v_per_s = kernel.iter().map(|&v| v / dt).collect::<Vec<_>>();
 
@@ -1715,10 +1827,25 @@ pub fn run_channel_touchstone_network_json(
         .first()
         .map(|sample| sample.s21.real())
         .unwrap_or(f64::NAN);
+    let active_policy = if use_idem_state_space {
+        IDEM_STATE_SPACE_POLICY_V1
+    } else {
+        TOUCHSTONE_CHANNEL_POLICY_V1
+    };
+    let causality_status = if use_idem_state_space {
+        "CausalDelayVfStateSpaceFoh"
+    } else {
+        "NotAssessedFiniteBandPeriodicDft"
+    };
+    let backend_name = if use_idem_state_space {
+        "rust_channel_idem_state_space"
+    } else {
+        "rust_channel_touchstone_network"
+    };
 
     let diagnostics_json = json!({
         "touchstone_network": {
-            "policy": TOUCHSTONE_CHANNEL_POLICY_V1,
+            "policy": active_policy,
             "acceptance": false,
             "stage_count": stages.len(),
             "stages": stage_metadata,
@@ -1839,14 +1966,15 @@ pub fn run_channel_touchstone_network_json(
                 "worst_index": reciprocity_diag.worst_index,
             },
             "causality": {
-                "status": "NotAssessedFiniteBandPeriodicDft",
+                "status": causality_status,
                 "precursor_energy_ratio": kernel_metrics.precursor_energy_ratio,
                 "tail_energy_ratio": kernel_metrics.tail_energy_ratio,
                 "peak_index": kernel_metrics.peak_index,
                 "peak_time_s": kernel_metrics.peak_time_s,
                 "peak_value": kernel_metrics.peak_value,
-                "diagnostic_only": true,
+                "diagnostic_only": !use_idem_state_space,
             },
+            "idem_delay_vf": idem_diagnostics,
             "terminations": {
                 "source_resistance_ohms": config.source_impedance,
                 "source_capacitance_f": config.source_capacitance_f,
@@ -1864,7 +1992,7 @@ pub fn run_channel_touchstone_network_json(
         output,
         Some(diagnostics_json),
         TOUCHSTONE_RESULT_SCHEMA_V1,
-        "rust_channel_touchstone_network",
+        backend_name,
         None,
     )
 }

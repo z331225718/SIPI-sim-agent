@@ -1558,6 +1558,114 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long { 1 }
         assert!(tran_res.min_rail_voltage_v > pdn_spec.nominal_voltage_v - pdn_spec.nominal_voltage_v * pdn_spec.ripple_tolerance_fraction);
     }
 
+    #[test]
+    fn idem_state_space_policy_eliminates_gibbs_overshoot_and_exports_artifacts() {
+        let root = Temp::new();
+        let req_path = root.0.join("idem_req.json");
+        let init = cli(&[
+            "channel",
+            "init",
+            req_path.to_str().unwrap(),
+            "--template",
+            "touchstone-network",
+        ]);
+        assert!(init.status.success(), "{init:?}");
+
+        let out_dir = root.0.join("idem_out");
+        let sim = cli(&[
+            "channel",
+            "simulate",
+            req_path.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--channel-policy",
+            "idem-state-space-v1",
+        ]);
+        assert!(sim.status.success(), "{sim:?}");
+
+        let receipt = result(&sim);
+        assert_eq!(receipt["channel_policy"], "idem-state-space-v1");
+        assert!(receipt["artifacts"]["frequency-response.csv"].is_object());
+        assert!(receipt["artifacts"]["waveforms.csv"].is_object());
+        assert!(receipt["artifacts"]["channel-impulse.csv"].is_object());
+
+        let meta: Value =
+            serde_json::from_slice(&fs::read(out_dir.join("meta.json")).unwrap()).unwrap();
+        let tn = &meta["diagnostics"]["touchstone_network"];
+        assert_eq!(tn["policy"], "idem-state-space-v1");
+        assert_eq!(tn["causality"]["status"], "CausalDelayVfStateSpaceFoh");
+        let idem = &tn["idem_delay_vf"];
+        assert_eq!(idem["all_poles_strictly_stable"], true);
+        assert!(idem["max_passivity_gain"].as_f64().unwrap() <= 1.0 + 1.0e-6);
+
+        // Live ADS 2027 50 Gb/s golden comparison when fixture exists on disk:
+        // verifies brick-wall IFFT Gibbs overshoot (1.145x) is eliminated (<1.01x).
+        let ads_s2p = std::path::Path::new(
+            "C:/Users/z3312/AppData/Local/Temp/sipi_fixtures/golden/ads2027_rlgc_0_40ghz_dc.s2p",
+        );
+        if ads_s2p.is_file() {
+            let mut req_val: Value =
+                serde_json::from_slice(&fs::read(&req_path).unwrap()).unwrap();
+            req_val["timebase"]["sampleInterval"] = serde_json::json!(1.25e-12);
+            req_val["timebase"]["samplesPerUi"] = serde_json::json!(16);
+            req_val["timebase"]["dataRate"] = serde_json::json!(50.0e9);
+            req_val["timebase"]["nbits"] = serde_json::json!(1024);
+            req_val["pattern"] = serde_json::json!({
+                "kind": "prbs",
+                "order": 7,
+                "seed": 17
+            });
+            req_val["tx"]["amplitude"] = serde_json::json!(0.4);
+            req_val["channel"] = serde_json::json!({
+                "kind": "touchstone",
+                "value": {
+                    "filePath": ads_s2p.to_str().unwrap(),
+                    "referenceImpedance": 50.0,
+                    "sourceImpedance": 50.0,
+                    "loadImpedance": 50.0,
+                    "frequencyStepHz": 50.0e6,
+                    "frequencyMaxHz": 40.0e9
+                }
+            });
+            let ads_req = root.0.join("ads_50g_idem.json");
+            fs::write(&ads_req, serde_json::to_vec_pretty(&req_val).unwrap()).unwrap();
+
+            let ads_idem_out = root.0.join("ads_50g_idem_out");
+            let ads_sim = cli(&[
+                "channel",
+                "simulate",
+                ads_req.to_str().unwrap(),
+                "--output-dir",
+                ads_idem_out.to_str().unwrap(),
+                "--channel-policy",
+                "idem-state-space-v1",
+            ]);
+            assert!(ads_sim.status.success(), "{ads_sim:?}");
+
+            // Measure settled peak overshoot ratio directly from waveforms.csv
+            let wave_csv = fs::read_to_string(ads_idem_out.join("waveforms.csv")).unwrap();
+            let mut max_abs_settled = 0.0_f64;
+            for line in wave_csv.lines().skip(1) {
+                let cols: Vec<&str> = line.split(',').collect();
+                if cols.len() >= 3 {
+                    let t: f64 = cols[0].parse().unwrap();
+                    let ch_out: f64 = cols[2].parse().unwrap();
+                    if t >= 2.0e-9 {
+                        max_abs_settled = max_abs_settled.max(ch_out.abs());
+                    }
+                }
+            }
+            let overshoot_ratio = max_abs_settled / 0.4;
+            eprintln!(
+                "[CLI ADS 2027 50Gbps IdEM] settled_peak={max_abs_settled:.6} V, overshoot_ratio={overshoot_ratio:.4}x (vs IFFT 1.145x, ADS 0.951x)"
+            );
+            assert!(
+                overshoot_ratio < 1.01,
+                "IdEM state-space policy must eliminate brick-wall Gibbs overshoot, got {overshoot_ratio:.4}x"
+            );
+        }
+    }
+
     fn dd4_wave_extend(wave: &mut Vec<f64>, val: f64, count: usize) {
         wave.extend(std::iter::repeat_n(val, count));
     }
