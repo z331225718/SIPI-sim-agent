@@ -243,6 +243,243 @@ impl DelayVfModelV1 {
         Ok(kernel)
     }
 
+    /// Coupled Branin traveling-wave port-RC FOH time-domain solver for a uniform
+    /// transmission line whose intrinsic one-way propagation factor is `self`
+    /// (`P(s) = exp(-s*tau) * P_tilde(s)`), with reference characteristic
+    /// impedance `zc0` and lumped shunt-RC terminations `(rs, cs)` and `(rl, cl)`.
+    ///
+    /// At each step `n`, `tau >= dt_s` strictly decouples port 1 and port 2:
+    ///   b1[n] = (P_tilde * a2_delayed)[n],   b2[n] = (P_tilde * a1_delayed)[n]
+    ///   Cs * dv1/dt + (1/Rs + 1/Zc0)*v1 = (2/Rs)*v_inc + (2/Zc0)*b1,  a1 = v1 - b1
+    ///   Cl * dv2/dt + (1/Rl + 1/Zc0)*v2 = (2/Zc0)*b2,                 a2 = v2 - b2
+    ///
+    /// Returns the load voltage waveform `v2(t)` for incident excitation `v_inc`
+    /// (`V_open = 2 * v_inc`), with zero algebraic loops and unconditional passivity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn simulate_branin_rc_ports_uniform(
+        &self,
+        v_inc: &[f64],
+        dt_s: f64,
+        zc0: f64,
+        rs: f64,
+        cs: f64,
+        rl: f64,
+        cl: f64,
+    ) -> Result<Vec<f64>, DelayVfErrorV1> {
+        if v_inc.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !dt_s.is_finite() || dt_s <= 0.0 || self.delay_s < dt_s {
+            return Err(DelayVfErrorV1::InvalidTimeStep);
+        }
+        if !zc0.is_finite()
+            || zc0 <= 0.0
+            || !rs.is_finite()
+            || rs <= 0.0
+            || !rl.is_finite()
+            || rl <= 0.0
+            || !cs.is_finite()
+            || cs < 0.0
+            || !cl.is_finite()
+            || cl < 0.0
+            || v_inc.iter().any(|v| !v.is_finite())
+        {
+            return Err(DelayVfErrorV1::NonFiniteInput);
+        }
+
+        let n = v_inc.len();
+        let ratio = self.delay_s / dt_s;
+        let d_int = ratio.floor() as usize;
+        let frac = (ratio - d_int as f64).clamp(0.0, 1.0);
+        if d_int < 1 {
+            return Err(DelayVfErrorV1::InvalidTimeStep);
+        }
+
+        let real_coeffs: Vec<(f64, f64, f64, f64)> = self
+            .real_poles
+            .iter()
+            .map(|&(p, r)| {
+                let (e, b0, b1) = foh_coeffs_real(p, dt_s);
+                (e, b0, b1, r)
+            })
+            .collect();
+        let cplx_coeffs: Vec<(Complex<f64>, Complex<f64>, Complex<f64>, Complex<f64>)> = self
+            .complex_pairs
+            .iter()
+            .map(|&(alpha, beta, r_re, r_im)| {
+                let (e, b0, b1) = foh_coeffs_complex(Complex::new(alpha, beta), dt_s);
+                (e, b0, b1, Complex::new(r_re, r_im))
+            })
+            .collect();
+
+        let mut x1_real = vec![0.0_f64; self.real_poles.len()];
+        let mut x1_cplx = vec![Complex::new(0.0, 0.0); self.complex_pairs.len()];
+        let mut x2_real = vec![0.0_f64; self.real_poles.len()];
+        let mut x2_cplx = vec![Complex::new(0.0, 0.0); self.complex_pairs.len()];
+
+        let g1 = 1.0 / rs + 1.0 / zc0;
+        let g2 = 1.0 / rl + 1.0 / zc0;
+        let src_foh = if cs > 0.0 {
+            Some(foh_coeffs_real(-g1 / cs, dt_s))
+        } else {
+            None
+        };
+        let load_foh = if cl > 0.0 {
+            Some(foh_coeffs_real(-g2 / cl, dt_s))
+        } else {
+            None
+        };
+
+        let mut a1_buf = vec![0.0_f64; n];
+        let mut a2_buf = vec![0.0_f64; n];
+        let mut v2_out = Vec::with_capacity(n);
+
+        let mut a1_del_prev = 0.0_f64;
+        let mut a2_del_prev = 0.0_f64;
+        let mut v1_prev = 0.0_f64;
+        let mut u1_prev = 0.0_f64;
+        let mut v2_prev = 0.0_f64;
+        let mut u2_prev = 0.0_f64;
+
+        for i in 0..n {
+            // Delayed incoming waves (strictly causal since d_int >= 1)
+            let a2_del_curr = if i >= d_int {
+                let s0 = a2_buf[i - d_int];
+                let s1 = if i > d_int { a2_buf[i - d_int - 1] } else { 0.0 };
+                (1.0 - frac) * s0 + frac * s1
+            } else {
+                0.0
+            };
+            let a1_del_curr = if i >= d_int {
+                let s0 = a1_buf[i - d_int];
+                let s1 = if i > d_int { a1_buf[i - d_int - 1] } else { 0.0 };
+                (1.0 - frac) * s0 + frac * s1
+            } else {
+                0.0
+            };
+
+            let (b1_curr, b2_curr) = if i == 0 {
+                (
+                    self.eval_output(a2_del_curr, &x1_real, &x1_cplx),
+                    self.eval_output(a1_del_curr, &x2_real, &x2_cplx),
+                )
+            } else {
+                let mut b1 = self.direct_term * a2_del_curr;
+                let mut b2 = self.direct_term * a1_del_curr;
+                for ((x1, x2), &(e, b0, b1_c, r)) in x1_real
+                    .iter_mut()
+                    .zip(x2_real.iter_mut())
+                    .zip(&real_coeffs)
+                {
+                    *x1 = e * (*x1) + b0 * a2_del_prev + b1_c * a2_del_curr;
+                    *x2 = e * (*x2) + b0 * a1_del_prev + b1_c * a1_del_curr;
+                    b1 += r * (*x1);
+                    b2 += r * (*x2);
+                }
+                for ((x1, x2), &(e, b0, b1_c, r)) in x1_cplx
+                    .iter_mut()
+                    .zip(x2_cplx.iter_mut())
+                    .zip(&cplx_coeffs)
+                {
+                    *x1 = e * (*x1) + b0 * a2_del_prev + b1_c * a2_del_curr;
+                    *x2 = e * (*x2) + b0 * a1_del_prev + b1_c * a1_del_curr;
+                    b1 += 2.0 * (r * (*x1)).re;
+                    b2 += 2.0 * (r * (*x2)).re;
+                }
+                (b1, b2)
+            };
+
+            // Port 1 (Source Rs || Cs)
+            let i1_drive = (2.0 / rs) * v_inc[i] + (2.0 / zc0) * b1_curr;
+            let v1_curr = match src_foh {
+                None => i1_drive / g1,
+                Some((e1, b0_1, b1_1)) => {
+                    let u1_curr = i1_drive / cs;
+                    let v1 = if i == 0 {
+                        0.0
+                    } else {
+                        e1 * v1_prev + b0_1 * u1_prev + b1_1 * u1_curr
+                    };
+                    u1_prev = u1_curr;
+                    v1
+                }
+            };
+            let a1_curr = v1_curr - b1_curr;
+
+            // Port 2 (Load Rl || Cl)
+            let i2_drive = (2.0 / zc0) * b2_curr;
+            let v2_curr = match load_foh {
+                None => i2_drive / g2,
+                Some((e2, b0_2, b1_2)) => {
+                    let u2_curr = i2_drive / cl;
+                    let v2 = if i == 0 {
+                        0.0
+                    } else {
+                        e2 * v2_prev + b0_2 * u2_prev + b1_2 * u2_curr
+                    };
+                    u2_prev = u2_curr;
+                    v2
+                }
+            };
+            let a2_curr = v2_curr - b2_curr;
+
+            a1_buf[i] = a1_curr;
+            a2_buf[i] = a2_curr;
+            v2_out.push(v2_curr);
+
+            a1_del_prev = a1_del_curr;
+            a2_del_prev = a2_del_curr;
+            v1_prev = v1_curr;
+            v2_prev = v2_curr;
+        }
+
+        Ok(v2_out)
+    }
+
+    /// Synthesize a discrete-time FOH kernel (`V_load / V_inc`) via coupled
+    /// Branin traveling-wave port-RC state-space propagation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn foh_branin_discrete_kernel(
+        &self,
+        dt_s: f64,
+        zc0: f64,
+        rs: f64,
+        cs: f64,
+        rl: f64,
+        cl: f64,
+        max_samples: usize,
+        tail_energy_tol: f64,
+    ) -> Result<Vec<f64>, DelayVfErrorV1> {
+        if !dt_s.is_finite() || dt_s <= 0.0 || self.delay_s < dt_s {
+            return Err(DelayVfErrorV1::InvalidTimeStep);
+        }
+        let len = max_samples.max(64);
+        let delay_samples = (self.delay_s / dt_s).ceil() as usize;
+        let min_len = (delay_samples + 32).min(len);
+
+        // Place unit PWL tent at index 1 so both rising and falling ramps are
+        // integrated cleanly without t=0 boundary clipping, then shift back by 1.
+        let mut delta = vec![0.0_f64; len + 1];
+        delta[1] = 1.0;
+        let full = self.simulate_branin_rc_ports_uniform(&delta, dt_s, zc0, rs, cs, rl, cl)?;
+        let mut kernel = full[1..].to_vec();
+
+        let peak = kernel
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        let thresh = peak * tail_energy_tol.clamp(1.0e-12, 1.0e-4);
+        let mut last_sig = min_len.saturating_sub(1);
+        for (idx, &v) in kernel.iter().enumerate().skip(min_len) {
+            if v.abs() > thresh {
+                last_sig = idx;
+            }
+        }
+        kernel.truncate((last_sig + 2).min(len));
+        Ok(kernel)
+    }
+
     /// Exact FOH (piecewise-linear) continuous-time recursive convolution on a
     /// uniform grid with spacing `dt_s`.
     pub fn simulate_foh_uniform(
@@ -2007,5 +2244,75 @@ mod tests {
             sipi_pre_drift < 1.0e-9,
             "IdEM model must be strictly causal before tau, got drift={sipi_pre_drift}"
         );
+    }
+
+    #[test]
+    fn branin_rc_ports_matches_exact_mismatched_bounces_and_both_cap_dc() {
+        // Exact lossless one-way propagation P(s) = exp(-s * tau), tau = 250 ps
+        let tau = 250.0e-12;
+        let dt = 1.953125e-12; // 128 samples per one-way delay
+        let zc0 = 100.0;
+        let one_way = DelayVfModelV1 {
+            delay_s: tau,
+            direct_term: 1.0,
+            real_poles: Vec::new(),
+            complex_pairs: Vec::new(),
+            metrics: DelayVfFitMetricsV1 {
+                order: 0,
+                extracted_delay_s: tau,
+                rms_error: 0.0,
+                relative_rms_error: 0.0,
+                magnitude_rms_error: 0.0,
+                max_abs_error: 0.0,
+                dc_abs_error: Some(0.0),
+                max_passivity_gain: 1.0,
+                passivity_enforced: false,
+                passivity_iterations: 0,
+                causality_projection_applied: false,
+                all_poles_strictly_stable: true,
+            },
+        };
+
+        // Case 1: Purely resistive mismatch Rs=50, Zc=100, Rl=200 -> exact lattice bounces
+        // First arrival at t = tau: v2 = 2 * (Zc/(Rs+Zc)) * (2*Rl/(Rl+Zc)) / 2? Wait:
+        // Source launch a1_0 = (2*Zc / (Rs+Zc)) * v_inc; at load b2 = a1_0,
+        // v2_1 = (2*Rl / (Rl+Zc)) * b2 = 4*Zc*Rl / ((Rs+Zc)*(Rl+Zc)) * v_inc
+        // Gamma_l = (Rl - Zc)/(Rl + Zc) = 1/3, Gamma_s = (Rs - Zc)/(Rs + Zc) = -1/3
+        let rs = 50.0;
+        let rl = 200.0;
+        let gamma_s = (rs - zc0) / (rs + zc0);
+        let gamma_l = (rl - zc0) / (rl + zc0);
+        let first_step = 4.0 * zc0 * rl / ((rs + zc0) * (rl + zc0));
+        let second_step = first_step * (1.0 + gamma_l * gamma_s);
+        let dc_exact = 2.0 * rl / (rs + rl);
+
+        let n = 1024;
+        let unit_step = vec![1.0_f64; n];
+        let v2_step = one_way
+            .simulate_branin_rc_ports_uniform(&unit_step, dt, zc0, rs, 0.0, rl, 0.0)
+            .unwrap();
+        // Before arrival (k = 100 < 128): strictly 0
+        assert!(v2_step[100].abs() < 1.0e-12);
+        // After 1st bounce (k = 200 in [128, 384)): exact first_step
+        assert!((v2_step[200] - first_step).abs() < 1.0e-12);
+        // After 2nd bounce (k = 450 in [384, 640)): exact second_step
+        assert!((v2_step[450] - second_step).abs() < 1.0e-12);
+
+        // Discrete kernel DC sum matches 2*Rl/(Rs+Rl) for both-cap (Cs>0, Cl>0).
+        // On a lossless line with shunt capacitances at both ends, high-frequency
+        // cavity modes leak algebraically (~1/t^2), so 8192 samples (~16 ns) lands
+        // within a few ppm of exact DC.
+        let kernel = one_way
+            .foh_branin_discrete_kernel(dt, zc0, 80.0, 0.25e-12, 120.0, 0.35e-12, 8192, 1.0e-12)
+            .unwrap();
+        let dc_sum: f64 = kernel.iter().sum();
+        let expected_dc = 2.0 * 120.0 / (80.0 + 120.0);
+        assert!(
+            (dc_sum - expected_dc).abs() < 1.0e-5,
+            "both-cap Branin kernel DC sum={dc_sum}, expected={expected_dc}"
+        );
+        // Strictly causal before tau (k < 128)
+        assert!(kernel[..127].iter().all(|&v| v.abs() < 1.0e-15));
+        let _ = dc_exact;
     }
 }

@@ -1791,6 +1791,7 @@ fn run_channel_touchstone_network_impl(
         }
         let tail_start = (k.len() * 9) / 10;
         let tail_energy: f64 = k[tail_start..].iter().map(|v| v * v).sum();
+        let dc_gain_val = model.dc_gain() * power_scale;
         let metrics = KernelMetricsV1 {
             peak_index,
             peak_time_s: peak_index as f64 * dt,
@@ -1802,6 +1803,22 @@ fn run_channel_touchstone_network_impl(
                 0.0
             },
             precursor_energy_ratio: 0.0,
+            dc_synthesized: !dc_coverage.measured,
+            dc_source_frequency_hz: dc_coverage.source_frequency_hz,
+            dc_magnitude: sipi_channel::DcMagnitudeExtrapolationV1 {
+                method: if dc_coverage.measured {
+                    sipi_channel::DcSynthesisMethodV1::Measured
+                } else {
+                    sipi_channel::DcSynthesisMethodV1::LinearPhaseDeembedded
+                },
+                points_used: cascaded_network.sample_count(),
+                value: dc_gain_val.abs(),
+                phase_fit_deg: if dc_gain_val < 0.0 { 180.0 } else { 0.0 },
+                group_delay_s: model.delay_s,
+                points_used_phase: cascaded_network.sample_count(),
+                aliased_steps: 0,
+                largest_phase_step_deg: 0.0,
+            },
         };
         let diag = Some(json!({
             "order": model.metrics.order,

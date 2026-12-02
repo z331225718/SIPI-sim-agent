@@ -377,48 +377,164 @@ pub(crate) fn run_channel_physical_idem_json(
         .collect::<Vec<_>>();
     let physical = voltage_transfer(line, &omega)?;
 
-    // Thermodynamic passivity bound for Vload / Vhalf_open is sqrt(Rl / Rs).
-    let power_scale = (line.load_impedance.0 / line.source_impedance.0).sqrt();
     let freqs_hz = frequency
         .iter()
         .map(|&f| SipiHertz::try_new(f).map_err(|_| invalid("invalid frequency grid")))
         .collect::<Result<Vec<_>, _>>()?;
-    let normalized_transfer: Vec<Complex64> =
-        physical.iter().map(|&h| h / power_scale).collect();
-
-    let model = fit_delay_vf_scalar_v1(&freqs_hz, &normalized_transfer, &DelayVfConfigV1::default())
-        .map_err(|e| invalid(&format!("IdEM Delay-VF fit failed: {e:?}")))?;
-
+    let power_scale = (line.load_impedance.0 / line.source_impedance.0).sqrt();
     let max_len = line
         .impulse_length
         .map(|l| ((l.0 / dt).round() as usize).clamp(64, 32768))
         .unwrap_or_else(|| sample_count.clamp(2048, 32768));
-    let mut kernel = model
-        .foh_discrete_kernel(dt, max_len, 1.0e-8)
-        .map_err(|e| invalid(&format!("IdEM FOH kernel synthesis failed: {e:?}")))?;
-    for v in &mut kernel {
-        *v *= power_scale;
-    }
 
-    let peak = kernel
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-        .map_or(0, |(i, _)| i);
+    // Prefer Branin traveling-wave port-RC state-space coupling when line delay >= dt:
+    // fits only the smooth intrinsic one-way propagation factor P(s) = exp(-gamma*L)
+    // (0 poles for lossless lines, ~12 poles for lossy lines) and couples exact
+    // lumped source/load RC port ODEs via FOH, eliminating Fabry-Perot pole starvation
+    // on mismatched and dual-capacitive lines.
+    let zc0 = line.characteristic_impedance.0;
+    let rs = line.source_impedance.0;
+    let cs = line.source_capacitance_f;
+    let rl = line.load_impedance.0;
+    let cl = line.load_capacitance_f;
+    let nominal_delay_s = line.length_m / line.propagation_velocity_m_per_s;
 
-    let contract = json!({
-        "policy": IDEM_STATE_SPACE_POLICY_V1,
-        "voltage": "Vload / Vhalf_open; open source is 2 * native TX; Cs is after Rs; all C values are differential-equivalent",
-        "frequency_step_hz": step,
-        "material_frequency_max_hz": frequency[last_bin],
-        "window": "none (unwindowed Delay-VF state-space fit)",
-        "impulse_origin_s": 0,
-        "discarded_prefix_samples": 0,
-        "retained_impulse_samples": kernel.len(),
-        "nominal_line_delay_s": line.length_m / line.propagation_velocity_m_per_s,
-        "kernel_peak_time_s": peak as f64 * dt,
-        "power_passivity_scale": power_scale,
-        "idem_delay_vf": {
+    let (kernel, idem_diag, coupling_mode) = if line.length_m > 0.0 && nominal_delay_s >= dt {
+        let (gamma, _zc) = calculate_metallic_line(
+            MetallicLineConfig {
+                skin_effect_resistance_ohm_per_m: line.skin_effect_resistance_ohm_per_m,
+                crossover_angular_frequency_rad_per_s: line.crossover_angular_frequency_rad_per_s,
+                dc_resistance_ohm_per_m: line.dc_resistance_ohm_per_m,
+                characteristic_impedance_ohm: zc0,
+                propagation_velocity_m_per_s: line.propagation_velocity_m_per_s,
+                loss_tangent: line.loss_tangent,
+            },
+            &omega[1..],
+        )
+        .map_err(NativeSimulationError::from)?;
+
+        let mut one_way = Vec::with_capacity(omega.len());
+        // Exact matched-port resistive DC attenuation for one-way propagation factor
+        one_way.push(Complex64::new(
+            2.0 * zc0 / (2.0 * zc0 + line.dc_resistance_ohm_per_m * line.length_m),
+            0.0,
+        ));
+        for g in gamma {
+            one_way.push((-g * line.length_m).exp());
+        }
+
+        let one_way_model =
+            fit_delay_vf_scalar_v1(&freqs_hz, &one_way, &DelayVfConfigV1::default())
+                .map_err(|e| invalid(&format!("IdEM one-way Delay-VF fit failed: {e:?}")))?;
+
+        if one_way_model.delay_s >= dt {
+            let k = one_way_model
+                .foh_branin_discrete_kernel(dt, zc0, rs, cs, rl, cl, max_len, 1.0e-9)
+                .map_err(|e| invalid(&format!("IdEM Branin FOH kernel synthesis failed: {e:?}")))?;
+
+            // Audit exact frequency-domain loaded voltage transfer of the Branin model
+            let one = Complex64::new(1.0, 0.0);
+            let mut err_sq = 0.0_f64;
+            let mut mag_err_sq = 0.0_f64;
+            let mut sig_sq = 0.0_f64;
+            let mut max_abs = 0.0_f64;
+            let mut dc_fit = 0.0_f64;
+            for (idx, (&f, &h_ref)) in frequency.iter().zip(&physical).enumerate() {
+                let w = std::f64::consts::TAU * f;
+                let src_div = Complex64::new(1.0, w * rs * cs);
+                let zs = Complex64::new(rs, 0.0) / src_div;
+                let zl = Complex64::new(rl, 0.0) / Complex64::new(1.0, w * rl * cl);
+                let gs = (zs - zc0) / (zs + zc0);
+                let gl = (zl - zc0) / (zl + zc0);
+                let p_fit = one_way_model.evaluate_hz(f);
+                let launch = Complex64::new(2.0 * zc0, 0.0) / (Complex64::new(rs, 0.0) + zc0 * src_div);
+                let h_fit = launch * (one + gl) * p_fit / (one - gs * gl * p_fit * p_fit);
+                if idx == 0 {
+                    dc_fit = h_fit.re;
+                }
+                let diff = (h_fit - h_ref).norm();
+                let mdiff = h_fit.norm() - h_ref.norm();
+                err_sq += diff * diff;
+                mag_err_sq += mdiff * mdiff;
+                sig_sq += h_ref.norm_sqr();
+                max_abs = max_abs.max(diff);
+            }
+            let n_f = frequency.len() as f64;
+            let rms_err = (err_sq / n_f).sqrt();
+            let mag_rms_err = (mag_err_sq / n_f).sqrt();
+            let rel_rms = if sig_sq > 1.0e-30 {
+                (err_sq / sig_sq).sqrt()
+            } else {
+                rms_err
+            };
+            let dc_err = (dc_fit - physical[0].re).abs();
+            let diag = json!({
+                "coupling_mode": "branin_traveling_wave_rc_ports",
+                "order": one_way_model.metrics.order,
+                "port_rc_states": usize::from(cs > 0.0) + usize::from(cl > 0.0),
+                "extracted_delay_s": one_way_model.delay_s,
+                "direct_term": one_way_model.direct_term,
+                "dc_gain": dc_fit,
+                "one_way_rms_error": one_way_model.metrics.rms_error,
+                "rms_error": rms_err,
+                "relative_rms_error": rel_rms,
+                "magnitude_rms_error": mag_rms_err,
+                "max_abs_error": max_abs,
+                "dc_abs_error": dc_err,
+                "max_passivity_gain": one_way_model.metrics.max_passivity_gain,
+                "passivity_enforced": one_way_model.metrics.passivity_enforced,
+                "passivity_iterations": one_way_model.metrics.passivity_iterations,
+                "causality_projection_applied": one_way_model.metrics.causality_projection_applied,
+                "all_poles_strictly_stable": one_way_model.metrics.all_poles_strictly_stable,
+                "kernel_samples": k.len(),
+            });
+            (k, diag, "branin_traveling_wave_rc_ports")
+        } else {
+            let normalized_transfer: Vec<Complex64> =
+                physical.iter().map(|&h| h / power_scale).collect();
+            let model =
+                fit_delay_vf_scalar_v1(&freqs_hz, &normalized_transfer, &DelayVfConfigV1::default())
+                    .map_err(|e| invalid(&format!("IdEM Delay-VF fit failed: {e:?}")))?;
+            let mut k = model
+                .foh_discrete_kernel(dt, max_len, 1.0e-8)
+                .map_err(|e| invalid(&format!("IdEM FOH kernel synthesis failed: {e:?}")))?;
+            for v in &mut k {
+                *v *= power_scale;
+            }
+            let diag = json!({
+                "coupling_mode": "scalar_loaded_transfer",
+                "order": model.metrics.order,
+                "extracted_delay_s": model.delay_s,
+                "direct_term": model.direct_term * power_scale,
+                "dc_gain": model.dc_gain() * power_scale,
+                "rms_error": model.metrics.rms_error * power_scale,
+                "relative_rms_error": model.metrics.relative_rms_error,
+                "magnitude_rms_error": model.metrics.magnitude_rms_error * power_scale,
+                "max_abs_error": model.metrics.max_abs_error * power_scale,
+                "dc_abs_error": model.metrics.dc_abs_error.map(|e| e * power_scale),
+                "max_passivity_gain": model.metrics.max_passivity_gain,
+                "passivity_enforced": model.metrics.passivity_enforced,
+                "passivity_iterations": model.metrics.passivity_iterations,
+                "causality_projection_applied": model.metrics.causality_projection_applied,
+                "all_poles_strictly_stable": model.metrics.all_poles_strictly_stable,
+                "kernel_samples": k.len(),
+            });
+            (k, diag, "scalar_loaded_transfer")
+        }
+    } else {
+        let normalized_transfer: Vec<Complex64> =
+            physical.iter().map(|&h| h / power_scale).collect();
+        let model =
+            fit_delay_vf_scalar_v1(&freqs_hz, &normalized_transfer, &DelayVfConfigV1::default())
+                .map_err(|e| invalid(&format!("IdEM Delay-VF fit failed: {e:?}")))?;
+        let mut k = model
+            .foh_discrete_kernel(dt, max_len, 1.0e-8)
+            .map_err(|e| invalid(&format!("IdEM FOH kernel synthesis failed: {e:?}")))?;
+        for v in &mut k {
+            *v *= power_scale;
+        }
+        let diag = json!({
+            "coupling_mode": "scalar_loaded_transfer",
             "order": model.metrics.order,
             "extracted_delay_s": model.delay_s,
             "direct_term": model.direct_term * power_scale,
@@ -433,9 +549,32 @@ pub(crate) fn run_channel_physical_idem_json(
             "passivity_iterations": model.metrics.passivity_iterations,
             "causality_projection_applied": model.metrics.causality_projection_applied,
             "all_poles_strictly_stable": model.metrics.all_poles_strictly_stable,
-            "kernel_samples": kernel.len(),
-        },
-        "td_contract": "clean-room MIT Delay-VF passive rational macro-model with causal FOH state-space recursive convolution",
+            "kernel_samples": k.len(),
+        });
+        (k, diag, "scalar_loaded_transfer")
+    };
+
+    let peak = kernel
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map_or(0, |(i, _)| i);
+
+    let contract = json!({
+        "policy": IDEM_STATE_SPACE_POLICY_V1,
+        "coupling_mode": coupling_mode,
+        "voltage": "Vload / Vhalf_open; open source is 2 * native TX; Cs is after Rs; all C values are differential-equivalent",
+        "frequency_step_hz": step,
+        "material_frequency_max_hz": frequency[last_bin],
+        "window": "none (unwindowed Delay-VF state-space fit)",
+        "impulse_origin_s": 0,
+        "discarded_prefix_samples": 0,
+        "retained_impulse_samples": kernel.len(),
+        "nominal_line_delay_s": nominal_delay_s,
+        "kernel_peak_time_s": peak as f64 * dt,
+        "power_passivity_scale": power_scale,
+        "idem_delay_vf": idem_diag,
+        "td_contract": "clean-room MIT Delay-VF passive rational macro-model with causal Branin/FOH state-space recursive convolution",
         "acceptance": false
     });
 
