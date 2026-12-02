@@ -41,7 +41,11 @@ enum ChannelPolicyMode {
 pub(crate) enum Failure {
     Usage,
     InvalidInput,
+    /// Input rejected with the specific reason the caller needs to fix it.
+    InvalidInputDetail(String),
     Io,
+    /// A stage that ran and failed, with its own explanation.
+    ExecutionDetail(String),
     Native(DirectRunError),
 }
 
@@ -49,8 +53,8 @@ impl Failure {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Usage => "usage",
-            Self::InvalidInput => "invalid_input",
-            Self::Io => "operational_failure",
+            Self::InvalidInput | Self::InvalidInputDetail(_) => "invalid_input",
+            Self::Io | Self::ExecutionDetail(_) => "operational_failure",
             Self::Native(error) => match error.code() {
                 "invalid_input" | "invalid_native_input" => "invalid_input",
                 "unsupported_native_input" => "unsupported",
@@ -67,6 +71,30 @@ impl Failure {
             "unsupported" => 4,
             "resource_limit_exceeded" => 5,
             _ => 5,
+        }
+    }
+
+    /// Route-specific explanation carried into the diagnostic `message`.
+    ///
+    /// A `DirectRunError` keeps both its machine code and its own text, so a
+    /// DC/grid/port-map failure is identifiable instead of collapsing into the
+    /// generic `cli.stdin-json.v1 / "command failed"` text. The diagnostic
+    /// `code`/`stage`/`rule_id` keys are unchanged; only the free-text message
+    /// becomes specific.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            Self::Usage => "usage: sipi channel help | init REQUEST.json [--template touchstone-network] | \
+                 simulate REQUEST.json --output-dir NEW_DIRECTORY [--channel-policy POLICY] | \
+                 sweep REQUEST.json --output-dir NEW_DIRECTORY [--channel-policy POLICY]"
+                .to_owned(),
+            Self::InvalidInput => {
+                "the channel request file is not a regular file or exceeds the request byte budget"
+                    .to_owned()
+            }
+            Self::InvalidInputDetail(message) => message.clone(),
+            Self::ExecutionDetail(message) => message.clone(),
+            Self::Io => "i/o failure while reading the request or writing a channel artifact".to_owned(),
+            Self::Native(error) => format!("{}: {error}", error.code()),
         }
     }
 }
@@ -98,6 +126,13 @@ pub(crate) fn execute(action: &str, arguments: &[String]) -> Result<String, Fail
             ],
             "input_schema": "pybert.simulation.v1",
             "input_units": "SI; impulseResponseVoltsPerSecond is converted by the owning core",
+            // DDJ/RJ/PJ decomposition needs at least two full PRBS periods, so a
+            // 512-bit PRBS9 request cannot be analyzed. Say so here instead of
+            // letting the caller discover it from a failed run.
+            "analysis_requirements": {
+                "includeJitter": "needs at least two full PRBS periods in the analyzed window; PRBS9 needs >= 1022 UI (timebase.nbits >= 1022, or analysis.jitterEyeUis >= 1022), the 512-bit template is too short",
+                "includeBathtub": "same pattern-period requirement as includeJitter"
+            },
             "backend": "in_process_sipi_pybert_direct",
             "workflow": "PB-02 sim-native",
             "channel_policies": {
@@ -191,18 +226,26 @@ fn init_request(request: &str, template_name: &str, template_bytes: &[u8]) -> Re
 fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value, Failure> {
     let file = File::open(request)?;
     if !file.metadata()?.is_file() {
-        return Err(Failure::InvalidInput);
+        return Err(Failure::InvalidInputDetail(
+            "the channel request path is not a regular file".to_owned(),
+        ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(Failure::InvalidInput);
+        return Err(Failure::InvalidInputDetail(format!(
+            "the channel request is {} bytes; the budget is {MAX_REQUEST_BYTES} bytes",
+            bytes.len()
+        )));
     }
     // Deserialize the original bytes too, before the owner's Value-based
     // preflight, so duplicate typed fields cannot silently pick the last value.
-    let input: SimulationInputV1 =
-        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidInput)?;
-    input.validate().map_err(|_| Failure::InvalidInput)?;
+    let input: SimulationInputV1 = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::InvalidInputDetail(format!("request JSON is not pybert.simulation.v1: {error}"))
+    })?;
+    input.validate().map_err(|error| {
+        Failure::InvalidInputDetail(format!("request failed contract validation: {error}"))
+    })?;
     sipi_pybert_direct::strict_simulation_input_json(&bytes)?;
 
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
@@ -567,36 +610,82 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
     Ok(receipt)
 }
 
-fn sweep(request: &Path, output: &Path, _mode: ChannelPolicyMode) -> Result<Value, Failure> {
+fn sweep(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value, Failure> {
     let file = File::open(request)?;
     if !file.metadata()?.is_file() {
-        return Err(Failure::InvalidInput);
+        return Err(Failure::InvalidInputDetail(
+            "the sweep request path is not a regular file".to_owned(),
+        ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(Failure::InvalidInput);
+        return Err(Failure::InvalidInputDetail(format!(
+            "the sweep request is {} bytes; the budget is {MAX_REQUEST_BYTES} bytes",
+            bytes.len()
+        )));
     }
 
-    let input: SimulationInputV1 =
-        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidInput)?;
-    input.validate().map_err(|_| Failure::InvalidInput)?;
+    let input: SimulationInputV1 = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::InvalidInputDetail(format!("sweep request JSON is not pybert.simulation.v1: {error}"))
+    })?;
+    input.validate().map_err(|error| {
+        Failure::InvalidInputDetail(format!("sweep request failed contract validation: {error}"))
+    })?;
 
-    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidInput)?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::InvalidInputDetail(format!("sweep request JSON is not readable: {error}"))
+    })?;
     let sweep_cfg: sipi_pybert_direct::EqSweepConfigV1 = raw
         .get("sweep")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     let base_dir = request.parent().unwrap_or_else(|| Path::new("."));
     let mut sim_input = input.clone();
-    if matches!(_mode, ChannelPolicyMode::TouchstoneNetwork) || matches!(input.channel, sipi_pybert_direct::ChannelInputV1::Touchstone(_)) {
-        let resp = sipi_pybert_direct::resolve_touchstone_channel_response(&bytes, base_dir)
-            .map_err(|_| Failure::InvalidInput)?;
-        sim_input.channel = sipi_pybert_direct::ChannelInputV1::ImpulseResponse(resp);
+    // The requested policy decides how the channel is resolved. A Touchstone
+    // channel always needs the network resolution; a metallic line must not be
+    // silently re-routed through the Touchstone resolver just because the
+    // caller asked for the touchstone policy.
+    match mode {
+        ChannelPolicyMode::TouchstoneNetwork => {
+            if !matches!(
+                input.channel,
+                sipi_pybert_direct::ChannelInputV1::Touchstone(_)
+            ) {
+                return Err(Failure::InvalidInputDetail(
+                    "--channel-policy touchstone-network-v1 requires a touchstone channel"
+                        .to_owned(),
+                ));
+            }
+            let resp = sipi_pybert_direct::resolve_touchstone_channel_response(&bytes, base_dir)?;
+            sim_input.channel = sipi_pybert_direct::ChannelInputV1::ImpulseResponse(resp);
+        }
+        ChannelPolicyMode::Compat | ChannelPolicyMode::PhysicalVoltage => {
+            if matches!(
+                input.channel,
+                sipi_pybert_direct::ChannelInputV1::Touchstone(_)
+            ) {
+                let resp =
+                    sipi_pybert_direct::resolve_touchstone_channel_response(&bytes, base_dir)?;
+                sim_input.channel = sipi_pybert_direct::ChannelInputV1::ImpulseResponse(resp);
+            }
+        }
     }
 
-    let report = sipi_pybert_direct::run_eq_sweep(&sim_input, &sweep_cfg)
-        .map_err(|_| Failure::InvalidInput)?;
+    let report = sipi_pybert_direct::run_eq_sweep(&sim_input, &sweep_cfg).map_err(|error| {
+        let is_invalid_config = matches!(error, sipi_pybert_direct::EqSweepError::InvalidConfig(_));
+        let code = if is_invalid_config {
+            "invalid_input"
+        } else {
+            "operational_failure"
+        };
+        let message = format!("{code}: {error}");
+        if is_invalid_config {
+            Failure::InvalidInputDetail(message)
+        } else {
+            Failure::ExecutionDetail(message)
+        }
+    })?;
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -608,13 +697,25 @@ fn sweep(request: &Path, output: &Path, _mode: ChannelPolicyMode) -> Result<Valu
 
     let meta = json!({
         "schema": "sipi.channel.sweep-result.v1",
+        "channelPolicy": match mode {
+            ChannelPolicyMode::PhysicalVoltage => PHYSICAL_CHANNEL_POLICY_V1,
+            ChannelPolicyMode::TouchstoneNetwork => TOUCHSTONE_CHANNEL_POLICY_V1,
+            ChannelPolicyMode::Compat => "pb-02-compat",
+        },
         "totalCandidates": report.total_candidates,
         "validCandidates": report.valid_candidates,
         "optimalCandidateId": report.optimal_candidate_id,
         "optimalCtleBoostDb": report.optimal_ctle_boost_db,
         "optimalTxFfeWeights": report.optimal_tx_ffe_weights,
         "optimalEyeHeightV": report.optimal_eye_height_v,
-        "optimalEyeWidthPs": report.optimal_eye_width_ps,
+        "optimalEyeWidthPs": match report.optimal_eye_width_ps {
+            Some(width) => json!(width),
+            None => json!("not_measured"),
+        },
+        "rankingMetric": report.ranking_metric,
+        "eyeWidthMeasuredCandidates": report.eye_width_measured_candidates,
+        "rlmMeasuredCandidates": report.rlm_measured_candidates,
+        "unmeasuredMetricPolicy": "not_measured columns are never ranked or reported as 0; the sweep runs the plain native link without analysis.statisticalEye",
     });
     write_new(&output.join("meta.json"), &serde_json::to_vec_pretty(&meta).map_err(|_| Failure::Io)?)?;
 
@@ -628,7 +729,10 @@ fn sweep(request: &Path, output: &Path, _mode: ChannelPolicyMode) -> Result<Valu
         "optimal_ctle_boost_db": report.optimal_ctle_boost_db,
         "optimal_tx_ffe_weights": report.optimal_tx_ffe_weights,
         "optimal_eye_height_v": report.optimal_eye_height_v,
-        "optimal_eye_width_ps": report.optimal_eye_width_ps,
+        "optimal_eye_width_ps": match report.optimal_eye_width_ps {
+            Some(width) => json!(width),
+            None => json!("not_measured"),
+        },
         "artifacts": {
             "request.json": file_identity(&output.join("request.json"))?,
             "sweep-results.csv": file_identity(&output.join("sweep-results.csv"))?,

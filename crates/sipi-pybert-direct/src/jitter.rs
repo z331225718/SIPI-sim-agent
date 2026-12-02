@@ -21,8 +21,14 @@ pub enum CrossingError {
     InvalidUi,
     #[error("ideal and actual crossing arrays must be non-empty and finite")]
     InvalidCrossingTrack,
-    #[error("pattern length must be positive and fit at least once in the TIE span")]
+    #[error("pattern length must be positive")]
     InvalidPatternLength,
+    #[error(
+        "data-dependent jitter needs at least two full PRBS periods: the DDJ pattern spans \
+         {pattern_len} UI (PRBS9 -> 2*(2^9-1) = 1022 UI) but the analyzed TIE window is only \
+         {nui} UI; raise timebase.nbits (or analysis.jitterEyeUis) to at least {pattern_len}"
+    )]
+    PatternShorterThanTwoPeriods { nui: usize, pattern_len: usize },
     #[error("the ideal crossing track has no usable even crossing count per pattern")]
     InvalidPatternCrossings,
     #[error("spectral jitter analysis requires at least 101 aligned finite TIE samples")]
@@ -285,8 +291,11 @@ pub fn calculate_data_dependent_jitter(
     if !ui_s.is_finite() || ui_s <= 0.0 {
         return Err(CrossingError::InvalidUi);
     }
-    if pattern_len == 0 || nui / pattern_len == 0 {
+    if pattern_len == 0 {
         return Err(CrossingError::InvalidPatternLength);
+    }
+    if nui / pattern_len == 0 {
+        return Err(CrossingError::PatternShorterThanTwoPeriods { nui, pattern_len });
     }
     if ideal_crossings_s.is_empty()
         || jitter_s.is_empty()

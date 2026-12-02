@@ -15,6 +15,13 @@ param([switch]$Check, [switch]$Channel)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# When the console code page is UTF-8 (65001, the default on the en-US GitHub
+# Windows runner) PowerShell 5.1 encodes bytes written to a native process's
+# stdin with a UTF-8 *preamble*, and neither $OutputEncoding nor
+# [Console]::OutputEncoding overrides it. JSON piped into `sipi.exe ... --stdin`
+# then arrives as EF BB BF + payload and the CLI rejects it as invalid_input.
+# The smoke therefore writes the request BOM-less and hands it to the child as
+# a redirected stdin file, which never goes through PowerShell's pipeline encoder.
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $target = 'x86_64-pc-windows-msvc'
 $targetDir = Join-Path $root 'target'
@@ -96,8 +103,18 @@ try {
         if ($LASTEXITCODE -ne 0 -or $version.status -ne 'ok') { throw 'Native CLI version smoke failed.' }
         $example = & $exe example channel.run --json | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $example.status -ne 'ok') { throw 'Native channel example smoke failed.' }
-        $run = $example.result.request | ConvertTo-Json -Depth 40 -Compress | & $exe channel run --stdin | ConvertFrom-Json
-        if ($LASTEXITCODE -ne 0 -or $run.status -ne 'ok' -or
+        $smokeDir = Join-Path $targetDir 'channel-smoke'
+        New-Item -ItemType Directory -Path $smokeDir -Force -ErrorAction Stop | Out-Null
+        $requestFile = Join-Path $smokeDir 'request.json'
+        $responseFile = Join-Path $smokeDir 'response.json'
+        $stderrFile = Join-Path $smokeDir 'stderr.txt'
+        $requestJson = $example.result.request | ConvertTo-Json -Depth 40 -Compress
+        [IO.File]::WriteAllText($requestFile, $requestJson, (New-Object System.Text.UTF8Encoding $false))
+        $child = Start-Process -FilePath $exe -ArgumentList @('channel', 'run', '--stdin') `
+            -RedirectStandardInput $requestFile -RedirectStandardOutput $responseFile `
+            -RedirectStandardError $stderrFile -NoNewWindow -Wait -PassThru
+        $run = Get-Content -LiteralPath $responseFile -Raw | ConvertFrom-Json
+        if ($child.ExitCode -ne 0 -or $run.status -ne 'ok' -or
             $run.result.kernel_sample_count -ne 2 -or
             $run.result.gain_v_per_v.Count -ne 2 -or
             $run.result.gain_v_per_v[0] -ne 1 -or $run.result.gain_v_per_v[1] -ne 0) {

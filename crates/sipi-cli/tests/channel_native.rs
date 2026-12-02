@@ -1474,4 +1474,1118 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long {
     fn dd4_wave_extend(wave: &mut Vec<f64>, val: f64, count: usize) {
         wave.extend(std::iter::repeat_n(val, count));
     }
+
+    // --- Fixtures from the field defect report ------------------------------
+    //
+    // `aedt_hfss_1pt.s4p` is a real AEDT 2026.1 HFSS 3D Layout export. The
+    // other four are **not**: `aedt_hfss_0_64ghz_dc.s4p`,
+    // `aedt_hfss_1_64ghz_nodc.s4p`, `uniform_0_01_02_03.s4p` and
+    // `nonuniform_0_01_05_10.s4p` are synthetic 0.125 GHz / 4-point sweeps built
+    // by copying that single measured row (`DEFECTS.md` in the fixture source
+    // directory says so), and they exist only to exercise the parser, the grid
+    // handling and the port map. `ads2027_rlgc_0_40ghz_dc.s2p` is a real
+    // Keysight ADS 2027 `hpeesofsim` AC solve of a 0.25 m RLGC line: 801 points,
+    // 0–40 GHz, with DC, and it is frequency dependent.
+    //
+    // Every fixture is copied out of `crates/sipi-pybert-direct/tests/fixtures/`
+    // into the per-test directory so the request's relative `filePath` resolves.
+    // Nothing is re-generated here.
+
+    fn fixture(root: &Temp, name: &str) -> String {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../sipi-pybert-direct/tests/fixtures")
+            .join(name);
+        let destination = root.0.join(name);
+        fs::copy(&source, &destination)
+            .unwrap_or_else(|error| panic!("copy fixture {}: {error}", source.display()));
+        name.to_owned()
+    }
+
+    /// Single-file Touchstone request with the real export's own frequency axis.
+    fn touchstone_file_request(file: &str) -> Value {
+        let mut request: Value = serde_json::from_slice(TEMPLATE_TOUCHSTONE).unwrap();
+        request["timebase"]["nbits"] = 256.into();
+        request["channel"]["value"] = serde_json::json!({
+            "filePath": file,
+            "referenceImpedance": 50.0,
+            "sourceImpedance": 50.0,
+            "loadImpedance": 50.0,
+            "applyRaisedCosineWindow": false,
+            "frequencyStepHz": 125e6,
+            "frequencyMaxHz": 64e9,
+            "impulseLength": 1e-9
+        });
+        request
+    }
+
+    fn meta_at(dir: &std::path::Path) -> Value {
+        serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn real_hfss_scan_without_dc_is_accepted_and_reports_synthesized_dc() {
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_1_64ghz_nodc.s4p");
+        let request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "nodc");
+        assert!(output.status.success(), "{output:?}");
+        let receipt = result(&output);
+        assert_eq!(receipt["status"], "complete");
+        assert_eq!(receipt["channel_policy"], "touchstone-network-v1");
+
+        let meta = meta_at(&root.0.join("nodc"));
+        let coverage = &meta["diagnostics"]["touchstone_network"]["frequency_grid_coverage"];
+        // The simulation grid always starts at 0 Hz, but this export has no
+        // measured 0 Hz point: the DC bin is synthesized and must say so.
+        assert_eq!(coverage["has_dc"], true);
+        assert_eq!(coverage["dc_measured"], false);
+        assert_eq!(coverage["dc_synthesized"], true);
+        assert_eq!(coverage["dc_source_frequency_hz"], 1.0e9);
+        assert_eq!(coverage["dc_method"], "lowest_measured_frequency_held_at_dc");
+
+        let resampling = &meta["diagnostics"]["touchstone_network"]["stages"][0]["resampling"];
+        assert_eq!(resampling["measured_min_hz"], 1.0e9);
+        assert_eq!(resampling["measured_max_hz"], 64.0e9);
+        assert_eq!(resampling["method"], "linear_complex_in_frequency");
+        assert!(resampling["held_below_band_points"].as_u64().unwrap() > 0);
+        assert!(resampling["max_abs_error_estimate"].is_number());
+
+        // The measured band is used, not extrapolated: the last grid point is
+        // the 64 GHz bin and no point lies above the data.
+        let (headers, rows) = csv(root.0.join("nodc/frequency-response.csv"));
+        assert_eq!(headers[0], "frequency_hz");
+        assert_eq!(rows.last().unwrap()[0], 64.0e9);
+    }
+
+    #[test]
+    fn real_hfss_scan_with_dc_reports_measured_dc() {
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+        let request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "with_dc");
+        assert!(output.status.success(), "{output:?}");
+        let coverage = &meta_at(&root.0.join("with_dc"))["diagnostics"]["touchstone_network"]
+            ["frequency_grid_coverage"];
+        assert_eq!(coverage["dc_measured"], true);
+        assert_eq!(coverage["dc_synthesized"], false);
+        assert_eq!(coverage["dc_source_frequency_hz"], 0.0);
+        assert_eq!(coverage["dc_method"], "measured_f=0");
+    }
+
+    #[test]
+    fn single_point_hfss_export_is_rejected_with_a_locatable_reason() {
+        // D1/D1b: a one-point real export cannot define a grid. The failure must
+        // name the stage, the file and the two-point requirement instead of the
+        // old `cli.stdin-json.v1 / "command failed"` text.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_1pt.s4p");
+        let request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "one_point");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!root.0.join("one_point/receipt.json").exists());
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(diagnostic.contains("\"code\":\"invalid_input\""), "{diagnostic}");
+        assert!(diagnostic.contains("aedt_hfss_1pt.s4p"), "{diagnostic}");
+        assert!(diagnostic.contains("at least two measured frequency points"), "{diagnostic}");
+        assert!(!diagnostic.contains("\"message\":\"command failed\""), "{diagnostic}");
+        // The diagnostic stays path-independent: no absolute temp path leaks.
+        assert!(!diagnostic.contains(&root.0.to_string_lossy().to_string()), "{diagnostic}");
+    }
+
+    #[test]
+    fn uniform_and_nonuniform_touchstone_grids_produce_different_impulse_responses() {
+        // D2: the two fixtures carry identical S data at 0/0.1/0.2/0.3 GHz and
+        // 0/0.1/0.5/1.0 GHz. Index-order alignment used to produce a
+        // bit-identical impulse response for both, i.e. the frequency labels
+        // were ignored.
+        let root = Temp::new();
+        let mut responses = Vec::new();
+        for (name, fixture_name) in [
+            ("uniform", "uniform_0_01_02_03.s4p"),
+            ("nonuniform", "nonuniform_0_01_05_10.s4p"),
+        ] {
+            let file = fixture(&root, fixture_name);
+            let request = touchstone_file_request(&file);
+            let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), name);
+            assert!(output.status.success(), "{name}: {output:?}");
+            let dir = root.0.join(name);
+            let impulse = fs::read(dir.join("channel-impulse.csv")).unwrap();
+            let (_, rows) = csv(dir.join("frequency-response.csv"));
+            let resampling =
+                meta_at(&dir)["diagnostics"]["touchstone_network"]["stages"][0]["resampling"].clone();
+            responses.push((
+                format!("{:x}", Sha256::digest(&impulse)),
+                rows.last().unwrap()[0],
+                resampling,
+            ));
+        }
+        let (uniform_sha, uniform_last_hz, uniform_resampling) = &responses[0];
+        let (nonuniform_sha, nonuniform_last_hz, nonuniform_resampling) = &responses[1];
+        assert_ne!(uniform_sha, nonuniform_sha, "impulse response ignored the frequency axis");
+        // Grid truncated to the narrowest measured band of each file.
+        assert_eq!(*uniform_last_hz, 250.0e6);
+        assert_eq!(*nonuniform_last_hz, 1.0e9);
+        assert_eq!(uniform_resampling["method"], "linear_complex_in_frequency");
+        assert_eq!(uniform_resampling["measured_points"], 4);
+        assert_eq!(nonuniform_resampling["measured_points"], 4);
+        // The sparse 0/0.1/0.5/1.0 GHz file spans a 4-bin gap; the uniform one
+        // spans 0.8 bins. Same S data, different real frequency spacing.
+        assert_eq!(uniform_resampling["max_measured_gap_bins"], 0.8);
+        assert_eq!(nonuniform_resampling["max_measured_gap_bins"], 4.0);
+        assert!(uniform_resampling["max_abs_error_estimate"].is_number());
+        assert!(nonuniform_resampling["max_abs_error_estimate"].is_number());
+    }
+
+    #[test]
+    fn unknown_port_map_is_rejected_and_the_effective_map_is_recorded() {
+        // D3: an unknown value used to fall back to the default map silently.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+
+        let mut misspelled = touchstone_file_request(&file);
+        misspelled["channel"]["value"]["portMap"] = "typo_xyz".into();
+        let output = root.run_touchstone(&serde_json::to_vec(&misspelled).unwrap(), "bad_map");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!root.0.join("bad_map/receipt.json").exists());
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(diagnostic.contains("unknown portMap 'typo_xyz'"), "{diagnostic}");
+        for accepted in [
+            "tx_plus_rx_plus_tx_minus_rx_minus",
+            "tx_plus_tx_minus_rx_plus_rx_minus",
+            "custom:P1,P2,P3,P4",
+        ] {
+            assert!(diagnostic.contains(accepted), "missing {accepted}: {diagnostic}");
+        }
+
+        // `custom:` is the string form of PortMapV1::Custom and is accepted.
+        let mut custom = touchstone_file_request(&file);
+        custom["channel"]["value"]["portMap"] = "custom:1,3,2,4".into();
+        let output = root.run_touchstone(&serde_json::to_vec(&custom).unwrap(), "custom_map");
+        assert!(output.status.success(), "{output:?}");
+        let port_map =
+            meta_at(&root.0.join("custom_map"))["diagnostics"]["touchstone_network"]["stages"][0]
+                ["port_map"]
+                .clone();
+        assert_eq!(port_map["requested"], "custom:1,3,2,4");
+        assert_eq!(port_map["effective"], "custom:1,3,2,4");
+        assert_eq!(port_map["indices_1_based"]["tx_plus"], 1);
+        assert_eq!(port_map["indices_1_based"]["tx_minus"], 3);
+        assert_eq!(port_map["indices_1_based"]["rx_plus"], 2);
+        assert_eq!(port_map["indices_1_based"]["rx_minus"], 4);
+
+        // Omitting portMap records the effective default instead of hiding it.
+        let default_request = touchstone_file_request(&file);
+        let output = root.run_touchstone(&serde_json::to_vec(&default_request).unwrap(), "default_map");
+        assert!(output.status.success(), "{output:?}");
+        let port_map =
+            meta_at(&root.0.join("default_map"))["diagnostics"]["touchstone_network"]["stages"][0]
+                ["port_map"]
+                .clone();
+        assert!(port_map["requested"].is_null());
+        assert_eq!(port_map["effective"], "tx_plus_rx_plus_tx_minus_rx_minus");
+    }
+
+    /// Request for the golden ADS channel: 0.125 GHz grid, 40 GHz band,
+    /// 8 ns impulse, no window.
+    fn golden_request(file: &str) -> Value {
+        let mut request: Value = serde_json::from_slice(TEMPLATE_TOUCHSTONE).unwrap();
+        request["timebase"]["nbits"] = 256.into();
+        request["channel"]["value"] = serde_json::json!({
+            "filePath": file,
+            "referenceImpedance": 50.0,
+            "sourceImpedance": 50.0,
+            "loadImpedance": 50.0,
+            "applyRaisedCosineWindow": false,
+            "frequencyStepHz": 125e6,
+            "frequencyMaxHz": 40e9,
+            "impulseLength": 8e-9
+        });
+        request
+    }
+
+    /// Write the golden fixture minus its measured 0 Hz row.
+    ///
+    /// Only the DC row is dropped: the next point stays at 0.05 GHz so the
+    /// remaining sweep is still dense enough for the magnitude extrapolation to
+    /// land close to the measured `S21(0)`.
+    fn golden_without_dc(root: &Temp, name: &str) -> String {
+        golden_truncated(root, name, 0.05, 1)
+    }
+
+    /// Write the golden fixture with every measured row below `cut_ghz`
+    /// dropped. No S value is altered; only rows are removed.
+    fn golden_truncated(root: &Temp, name: &str, cut_ghz: f64, minimum_rows: usize) -> String {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../sipi-pybert-direct/tests/fixtures/ads2027_rlgc_0_40ghz_dc.s2p");
+        let text = fs::read_to_string(&source).unwrap();
+        let mut lines = text
+            .lines()
+            .filter(|line| line.starts_with('!') || line.starts_with('#'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.push(
+            "! Derived from ads2027_rlgc_0_40ghz_dc.s2p by dropping every measured row".into(),
+        );
+        lines.push(format!("! below {cut_ghz} GHz. No S value was altered."));
+        let data = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| !line.starts_with('!') && !line.starts_with('#'))
+            .filter(|line| {
+                let frequency_ghz = line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|field| field.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN);
+                frequency_ghz >= cut_ghz - 1e-12
+            })
+            .collect::<Vec<_>>();
+        assert!(data.len() >= minimum_rows, "{} rows left", data.len());
+        lines.extend(data.into_iter().map(str::to_owned));
+        fs::write(root.0.join(name), lines.join("\n") + "\n").unwrap();
+        name.to_owned()
+    }
+
+    /// Write the golden fixture decimated to `step_ghz` starting at
+    /// `start_ghz`. Only rows are removed; no S value is altered.
+    ///
+    /// The golden file is a 0.05 GHz sweep, so a coarser step is a plain
+    /// row filter. Starting at 0.75 GHz with a 0.5 GHz step puts the first
+    /// measured point at `f_min / df = 1.5`, the case where the phase unwrap
+    /// has to decide between a -200 deg and a +160 deg step.
+    fn golden_decimated(
+        root: &Temp,
+        name: &str,
+        step_ghz: f64,
+        start_ghz: f64,
+        minimum_rows: usize,
+    ) -> String {
+        golden_decimated_band(root, name, step_ghz, start_ghz, f64::INFINITY, minimum_rows)
+    }
+
+    /// Same as `golden_decimated`, but also drops every row above `end_ghz`.
+    ///
+    /// Comparing two decimations of the same sweep is only meaningful when both
+    /// stop at the same band edge: the golden file ends at 40 GHz, and a grid
+    /// starting at 0.75 GHz reaches 39.75 GHz while one starting at 0.05 GHz
+    /// reaches 40 GHz, so the unclipped pair differs by the last 0.25 GHz of
+    /// channel rather than by the decimation. Clipping both to one edge makes
+    /// the comparison measure what it claims to.
+    fn golden_decimated_band(
+        root: &Temp,
+        name: &str,
+        step_ghz: f64,
+        start_ghz: f64,
+        end_ghz: f64,
+        minimum_rows: usize,
+    ) -> String {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../sipi-pybert-direct/tests/fixtures/ads2027_rlgc_0_40ghz_dc.s2p");
+        let text = fs::read_to_string(&source).unwrap();
+        let mut lines = text
+            .lines()
+            .filter(|line| line.starts_with('!') || line.starts_with('#'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.push(
+            "! Derived from ads2027_rlgc_0_40ghz_dc.s2p by keeping every measured row on the"
+                .into(),
+        );
+        lines.push(format!(
+            "! {step_ghz} GHz grid starting at {start_ghz} GHz up to {end_ghz} GHz. \
+             No S value was altered."
+        ));
+        let data = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| !line.starts_with('!') && !line.starts_with('#'))
+            .filter(|line| {
+                let frequency_ghz = line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|field| field.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN);
+                if frequency_ghz < start_ghz - 1e-12 || frequency_ghz > end_ghz + 1e-12 {
+                    return false;
+                }
+                let offset = (frequency_ghz - start_ghz) / step_ghz;
+                (offset - offset.round()).abs() < 1e-6
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            data.len() >= minimum_rows,
+            "{name}: {} rows left, expected at least {minimum_rows}",
+            data.len()
+        );
+        lines.extend(data.into_iter().map(str::to_owned));
+        fs::write(root.0.join(name), lines.join("\n") + "\n").unwrap();
+        name.to_owned()
+    }
+
+    /// Run one golden-file request and read back the three numbers these
+    /// regression tests compare.
+    fn golden_outcome(root: &Temp, file: &str, name: &str, step_hz: f64) -> GoldenOutcome {
+        golden_outcome_band(root, file, name, step_hz, 40e9)
+    }
+
+    /// Same as `golden_outcome`, with the simulation band edge chosen so two
+    /// runs of different measured grids can be compared over the same band.
+    fn golden_outcome_band(
+        root: &Temp,
+        file: &str,
+        name: &str,
+        step_hz: f64,
+        max_hz: f64,
+    ) -> GoldenOutcome {
+        let mut request = golden_request(file);
+        request["channel"]["value"]["frequencyStepHz"] = serde_json::json!(step_hz);
+        request["channel"]["value"]["frequencyMaxHz"] = serde_json::json!(max_hz);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), name);
+        assert!(output.status.success(), "{name}: {output:?}");
+        let dir = root.0.join(name);
+        let meta = meta_at(&dir);
+        let coverage = meta["diagnostics"]["touchstone_network"]["frequency_grid_coverage"].clone();
+        let resampling =
+            meta["diagnostics"]["touchstone_network"]["stages"][0]["resampling"].clone();
+        let (headers, rows) = csv(dir.join("channel-impulse.csv"));
+        assert_eq!(headers, vec!["time_s", "channel_impulse_v_per_v"]);
+        let dc_sum: f64 = rows.iter().map(|row| row[1]).sum();
+        let (wave_headers, wave_rows) = csv(dir.join("waveforms.csv"));
+        let rx_index = wave_headers
+            .iter()
+            .position(|header| header == "rx_output_v")
+            .unwrap();
+        let rx = wave_rows
+            .iter()
+            .map(|row| row[rx_index])
+            .collect::<Vec<_>>();
+        let pp = rx.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - rx.iter().copied().fold(f64::INFINITY, f64::min);
+        GoldenOutcome {
+            coverage,
+            resampling,
+            dc_sum,
+            pp,
+            rx,
+        }
+    }
+
+    struct GoldenOutcome {
+        coverage: Value,
+        resampling: Value,
+        dc_sum: f64,
+        pp: f64,
+        rx: Vec<f64>,
+    }
+
+    /// Measured `S21(0)` of the golden file, written by ADS itself.
+    const GOLDEN_DC_GAIN: f64 = 0.9680471736102;
+
+    #[test]
+    fn golden_ads_channel_recovers_the_dc_sign_past_ninety_degrees_of_rotation() {
+        // D1c: the magnitude half of the DC fix was right but the sign was
+        // taken from Re(S21(f_min)), which is a product of phase rotation, not
+        // a DC property. Truncating the real golden sweep at 0.25 GHz puts the
+        // first measured S21 at 0.966014 @ -100.001 deg, i.e. Re = -0.167769,
+        // and the old rule returned a DC gain of -0.969396 for a true +0.968047.
+        // The whole channel came out inverted.
+        let root = Temp::new();
+        let with_dc_file = fixture(&root, "ads2027_rlgc_0_40ghz_dc.s2p");
+        let truncated = golden_truncated(&root, "ads2027_rlgc_0_25ghz.s2p", 0.25, 796);
+
+        let reference = golden_outcome(&root, &with_dc_file, "sign_with_dc", 500e6);
+        let truncated_outcome = golden_outcome(&root, &truncated, "sign_from_025ghz", 500e6);
+
+        // The DC gain keeps its sign and its magnitude.
+        assert!(
+            truncated_outcome.dc_sum > 0.0,
+            "DC gain came out {} — the channel is inverted",
+            truncated_outcome.dc_sum
+        );
+        // 1.35e-3 is the accuracy the linear magnitude fit can reach from a
+        // 0.25 GHz band edge: this fixture's RLGC is a piecewise-linear table
+        // with a breakpoint at 0.1 GHz, where |S21| flattens out, and that
+        // breakpoint is invisible from 0.25 GHz up. The point of this test is
+        // the sign, which used to be wrong by 2.0, not the third digit.
+        assert!(
+            (truncated_outcome.dc_sum - GOLDEN_DC_GAIN).abs() < 2e-3,
+            "sum(channel_impulse) = {} vs measured DC gain {GOLDEN_DC_GAIN}",
+            truncated_outcome.dc_sum
+        );
+
+        let extrapolation = &truncated_outcome.coverage["dc_magnitude_extrapolation"];
+        assert_eq!(extrapolation["method"], "linear_phase_deembedded_extrapolation");
+        let stage_s21 = &extrapolation["stages"][0]["s21"];
+        assert!(
+            stage_s21["value_re"].as_f64().unwrap() > 0.0,
+            "stage S21 DC bin must be positive: {stage_s21}"
+        );
+        assert_eq!(stage_s21["value_im"], 0.0);
+        // phi_0 of a lossless line is 0; the fitted delay is the line's own.
+        assert!(
+            extrapolation["phase_fit_deg"].as_f64().unwrap().abs() < 0.1,
+            "{extrapolation}"
+        );
+        assert!(
+            (extrapolation["group_delay_s"].as_f64().unwrap() - 1.111109e-9).abs() < 1e-12,
+            "{extrapolation}"
+        );
+        assert!(extrapolation["points_used_phase"].as_u64().unwrap() >= 2);
+
+        // S11 was wrong the same way: the old rule gave -0.0048 where the true
+        // DC reflection is +0.007264.
+        let stage_s11 = &extrapolation["stages"][0]["s11"];
+        assert!(
+            stage_s11["value_re"].as_f64().unwrap() > 0.0,
+            "stage S11 DC bin must be positive: {stage_s11}"
+        );
+
+        // Dropping 0.25 GHz of sweep must not move the link result.
+        let relative = (truncated_outcome.pp - reference.pp).abs() / reference.pp;
+        assert!(
+            relative < 0.01,
+            "rx peak-to-peak moved {:.4}% when the sweep was cut at 0.25 GHz",
+            relative * 100.0
+        );
+    }
+
+    #[test]
+    fn grid_points_below_the_measured_band_are_extrapolated_not_held() {
+        // D1d: 0 < f < f_min used to copy the lowest measured sample. On an
+        // electrically long channel that is a different phasor, not "the
+        // closest data point": S21(1 GHz) = 0.955963 @ -40 deg standing in for
+        // S21(0.5 GHz) = 0.962644 @ +160 deg moved rx peak-to-peak by 28 % in
+        // the audit probe and by 36 % on this 32 Gb/s PRBS-9 run. Putting the
+        // zero-order hold back makes this test fail at 35.8 %.
+        let root = Temp::new();
+        let with_dc_file = fixture(&root, "ads2027_rlgc_0_40ghz_dc.s2p");
+        let truncated = golden_truncated(&root, "ads2027_rlgc_1ghz.s2p", 1.0, 781);
+
+        // One grid point below the band edge: 0.5 GHz.
+        let reference = golden_outcome(&root, &with_dc_file, "band_with_dc", 500e6);
+        let truncated_outcome = golden_outcome(&root, &truncated, "band_from_1ghz", 500e6);
+
+        let resampling = &truncated_outcome.resampling;
+        // Two grid points sit below the 1 GHz band edge: f = 0 and 0.5 GHz.
+        // Both are extrapolated; the old code held the measured sample at both
+        // and only counted the 0.5 GHz one, which is where the +1 came from.
+        assert_eq!(resampling["held_below_band_points"], 2);
+        assert_eq!(resampling["simulation_points"], 81);
+        let exact = resampling["exact_points"].as_u64().unwrap();
+        let interpolated = resampling["interpolated_points"].as_u64().unwrap();
+        let below = resampling["held_below_band_points"].as_u64().unwrap();
+        assert_eq!(exact + interpolated + below, 81);
+        assert_eq!(exact, 79);
+        assert_eq!(interpolated, 0);
+        assert!(
+            resampling["held_below_band_warning"].is_string(),
+            "{resampling}"
+        );
+        assert!(
+            resampling["held_below_band_rule"]
+                .as_str()
+                .unwrap()
+                .contains("de-delayed DC model"),
+            "{resampling}"
+        );
+
+        let relative = (truncated_outcome.pp - reference.pp).abs() / reference.pp;
+        assert!(
+            relative < 0.01,
+            "rx peak-to-peak moved {:.4}% when the sweep was cut at 1 GHz",
+            relative * 100.0
+        );
+        let worst = truncated_outcome
+            .rx
+            .iter()
+            .zip(&reference.rx)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(worst < 0.01, "max |delta rx| = {worst}");
+    }
+
+    #[test]
+    fn resampling_counters_partition_the_grid_exactly() {
+        // D1c follow-up: exact + interpolated + held summed to
+        // simulation_points + 1 because the synthesized f = 0 bin was counted
+        // as an interpolated point on top of the real interpolation.
+        let root = Temp::new();
+        let with_dc_file = fixture(&root, "ads2027_rlgc_0_40ghz_dc.s2p");
+        let truncated = golden_truncated(&root, "ads2027_rlgc_0_5ghz.s2p", 0.5, 791);
+        for (name, file, step) in [
+            ("count_with_dc", with_dc_file.as_str(), 125e6),
+            ("count_from_05ghz", truncated.as_str(), 125e6),
+        ] {
+            let outcome = golden_outcome(&root, file, name, step);
+            let resampling = &outcome.resampling;
+            let exact = resampling["exact_points"].as_u64().unwrap();
+            let interpolated = resampling["interpolated_points"].as_u64().unwrap();
+            let below = resampling["held_below_band_points"].as_u64().unwrap();
+            let simulation = resampling["simulation_points"].as_u64().unwrap();
+            assert_eq!(
+                exact + interpolated + below,
+                simulation,
+                "{name}: {exact} + {interpolated} + {below} != {simulation}"
+            );
+        }
+    }
+
+    #[test]
+    fn golden_ads_channel_synthesizes_a_real_dc_gain_instead_of_projecting_phase() {
+        // D1: the AEDT fixtures are frequency flat, so a DC bin built from
+        // Re(S21) looks fine on them. On the real ADS 2027 RLGC channel S21 has
+        // already rotated 20 deg at 0.05 GHz, and copying its real part put the
+        // DC gain 6 % low (sum of the impulse response 0.732 instead of 0.968,
+        // a 24 % error).
+        //
+        // This case only reaches -20 deg of rotation, so it does NOT cover the
+        // sign defect; `golden_ads_channel_recovers_the_dc_sign_past_ninety_degrees_of_rotation`
+        // does.
+        let root = Temp::new();
+        let with_dc_file = fixture(&root, "ads2027_rlgc_0_40ghz_dc.s2p");
+        let without_dc_file = golden_without_dc(&root, "ads2027_rlgc_0_40ghz_nodc.s2p");
+
+        let with_dc = golden_outcome(&root, &with_dc_file, "golden_with_dc", 125e6);
+        let no_dc = golden_outcome(&root, &without_dc_file, "golden_without_dc", 125e6);
+
+        assert!((with_dc.dc_sum - GOLDEN_DC_GAIN).abs() < 1e-3, "{}", with_dc.dc_sum);
+        assert!((no_dc.dc_sum - GOLDEN_DC_GAIN).abs() < 1e-3, "{}", no_dc.dc_sum);
+
+        // The synthesized DC bin is real: no phase was carried over from the
+        // lowest measured point.
+        let extrapolation = &no_dc.coverage["dc_magnitude_extrapolation"];
+        assert_eq!(extrapolation["phase_deg"], 0.0);
+        assert_eq!(extrapolation["method"], "linear_phase_deembedded_extrapolation");
+        assert!(extrapolation["points_used"].as_u64().unwrap() >= 2);
+        assert!(extrapolation["points_used_phase"].as_u64().unwrap() >= 2);
+        let stage_s21 = &extrapolation["stages"][0]["s21"];
+        assert_eq!(stage_s21["value_im"], 0.0);
+        assert!(
+            (stage_s21["value_re"].as_f64().unwrap() - GOLDEN_DC_GAIN).abs() < 1e-3,
+            "{stage_s21}"
+        );
+        assert_eq!(no_dc.coverage["dc_measured"], false);
+        assert_eq!(no_dc.coverage["dc_synthesized"], true);
+        assert_eq!(no_dc.coverage["dc_method"], "lowest_measured_frequency_held_at_dc");
+        assert_eq!(with_dc.coverage["dc_measured"], true);
+        assert_eq!(with_dc.coverage["dc_synthesized"], false);
+        assert_eq!(with_dc.coverage["dc_method"], "measured_f=0");
+
+        // Dropping the measured DC row must not move the link result.
+        let relative = (no_dc.pp - with_dc.pp).abs() / with_dc.pp;
+        assert!(
+            relative < 0.01,
+            "rx peak-to-peak moved {:.4}% between the DC and no-DC variants",
+            relative * 100.0
+        );
+
+        // The phase rotation the resampler has to walk is reported, and the
+        // warning names it instead of leaving max_abs_error_estimate as the
+        // only, misleading, number.
+        let resampling = &no_dc.resampling;
+        let phase_step = resampling["max_phase_step_deg"].as_f64().unwrap();
+        assert!((phase_step - 20.0).abs() < 0.5, "{phase_step}");
+        assert!(resampling["max_abs_error_estimate"].is_number());
+        assert!(resampling["chord_attenuation_warning"].is_string());
+        assert!(resampling["max_abs_error_estimate_scope"].is_string());
+    }
+
+    #[test]
+    fn aliased_phase_steps_keep_the_dc_sign_on_the_real_ads_channel() {
+        // D1e: folding a measured step into (-180, 180] is ambiguous once the
+        // step exceeds 180 deg. The real ADS channel rotates -200 deg per point
+        // when decimated to a 0.5 GHz grid starting at 0.75 GHz, so the fold
+        // reports +160 deg, the fitted slope carries a +360/df bias and the
+        // intercept lands on +179.999 deg. Before the causal branch the DC gain
+        // came out -0.964950 for a true +0.968047 and the whole channel was
+        // inverted, with no warning anywhere in meta.json.
+        let root = Temp::new();
+        // Both decimations stop at the same band edge. The golden sweep runs to
+        // 40 GHz, but a grid starting at 0.75 GHz only lands on 39.75 GHz, so
+        // an unclipped pair would differ by 0.25 GHz of channel as well as by
+        // the decimation — the reference's extra band edge is worth 3.8 % of
+        // rx peak-to-peak on its own, which would hide any real regression.
+        let decimated =
+            golden_decimated_band(&root, "ads2027_rlgc_0p5ghz_step.s2p", 0.5, 0.75, 39.75, 79);
+        let reference =
+            golden_decimated_band(&root, "ads2027_rlgc_0p05ghz_step.s2p", 0.05, 0.75, 39.75, 781);
+
+        // Same simulation grid and same band edge for both runs, so the only
+        // difference is how densely the channel was measured.
+        let aliased = golden_outcome_band(&root, &decimated, "alias_0p5ghz_step", 500e6, 39.75e9);
+        let truth = golden_outcome_band(&root, &reference, "alias_0p05ghz_step", 500e6, 39.75e9);
+
+        // The sign is the point of this test.
+        assert!(
+            aliased.dc_sum > 0.0,
+            "sum(channel_impulse) = {} — the DC gain lost its sign to the phase alias",
+            aliased.dc_sum
+        );
+        // 2e-3 is what the three-point linear |S| fit can reach from this band
+        // edge: |S21| of this fixture is convex in f, so a chord through three
+        // points extrapolated to 0 Hz lands 3.1e-3 low from a 0.5 GHz step and
+        // 1.3e-3 high from a 0.05 GHz step. The sign and the phase are what this
+        // test locks; the magnitude window is shared with the tests above.
+        assert!(
+            (aliased.dc_sum - GOLDEN_DC_GAIN).abs() < 5e-3,
+            "sum(channel_impulse) = {} vs measured DC gain {GOLDEN_DC_GAIN}",
+            aliased.dc_sum
+        );
+        assert!(
+            (truth.dc_sum - GOLDEN_DC_GAIN).abs() < 2e-3,
+            "dense reference sum(channel_impulse) = {} vs {GOLDEN_DC_GAIN}",
+            truth.dc_sum
+        );
+        let extrapolation = &aliased.coverage["dc_magnitude_extrapolation"];
+        assert_eq!(extrapolation["method"], "linear_phase_deembedded_extrapolation");
+        let stage_s21 = &extrapolation["stages"][0]["s21"];
+        assert!(
+            stage_s21["value_re"].as_f64().unwrap() > 0.0,
+            "stage S21 DC bin must be positive: {stage_s21}"
+        );
+        assert!(
+            extrapolation["phase_fit_deg"].as_f64().unwrap().abs() < 1.0,
+            "phi_0 must be near 0 for a line, not near a half turn: {extrapolation}"
+        );
+        assert!(
+            extrapolation["group_delay_s"].as_f64().unwrap() > 0.0,
+            "a passive line has a positive group delay: {extrapolation}"
+        );
+        assert!(
+            (extrapolation["group_delay_s"].as_f64().unwrap() - 1.111110e-9).abs() < 1e-12,
+            "{extrapolation}"
+        );
+        // The alias itself must be recorded, not just survived. The folded
+        // rotation reports 160 deg, which is below every 180 deg test, so only
+        // the DC fit's own counter can say the sweep was decoded.
+        assert_eq!(stage_s21["aliased_steps"].as_u64().unwrap(), 2, "{stage_s21}");
+        assert!(
+            aliased.resampling["phase_alias_warning"].is_string(),
+            "an aliased sweep must warn: {}",
+            aliased.resampling
+        );
+        assert_eq!(aliased.resampling["phase_alias_threshold_deg"], 180.0);
+        // The dense reference is not aliased and must not warn.
+        assert!(
+            truth.resampling["phase_alias_warning"].is_null(),
+            "{}",
+            truth.resampling
+        );
+        assert_eq!(
+            truth.coverage["dc_magnitude_extrapolation"]["stages"][0]["s21"]["aliased_steps"],
+            0
+        );
+
+        // Decimating the sweep by 10x must not move the link result now that
+        // the phasor is interpolated along its arc instead of across a chord
+        // that crosses the origin. Measured on the band-matched pair above the
+        // two runs agree to 0.008 %; the 1 % allowance is for the interpolant,
+        // not for a band-edge mismatch, which the clipping above removes.
+        let relative = (aliased.pp - truth.pp).abs() / truth.pp;
+        assert!(
+            relative < 0.01,
+            "rx peak-to-peak moved {:.4}% when the sweep was decimated to 0.5 GHz steps",
+            relative * 100.0
+        );
+    }
+
+    #[test]
+    fn an_aliased_sweep_whose_causal_branch_is_impossible_is_refused() {
+        // The causal branch resolves the alias by assuming passivity. When that
+        // assumption produces an impossible fit — here the real ADS channel
+        // decimated to a 1 GHz step from 2.5 GHz, whose fitted delay of 0.111 ns
+        // is plausible but whose intercept lands on +179.999 deg, so the DC gain
+        // of a through path comes out negative — the run must stop instead of
+        // writing a sign nobody can defend.
+        //
+        // Note that this sweep reports `aliased_steps == 0` in the DC fit: its
+        // true rotation is -400 deg per point, which folds to -40 deg, and a
+        // -40 deg step is never counted as an alias. That is exactly why the
+        // refusal cannot be keyed off that counter — see
+        // `test_the_turn_lattice_not_the_alias_counter_decides_the_dc_sign` in
+        // sipi-channel. The discriminator is the whole-turn lattice: here
+        // f_min / df = 2.5 is not an integer, so a whole-turn shift moves phi_0
+        // onto a different residue and the sign is a coin flip.
+        let root = Temp::new();
+        let decimated = golden_decimated(&root, "ads2027_rlgc_1ghz_step.s2p", 1.0, 2.5, 38);
+        let mut request = golden_request(&decimated);
+        request["channel"]["value"]["frequencyStepHz"] = serde_json::json!(500e6);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "alias_refused");
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "a refused DC synthesis is invalid input, not a crash: {output:?}"
+        );
+        let dir = root.0.join("alias_refused");
+        let meta = meta_at(&dir);
+        assert_eq!(meta["schema"], "sipi.channel.dc-synthesis-refusal.v1");
+        assert_eq!(meta["status"], "refused");
+        assert_eq!(meta["dc_bin_synthesized"], false);
+        assert_eq!(meta["stage"], "primary_touchstone");
+        assert_eq!(meta["parameter"], "s12");
+        assert_eq!(meta["source_frequency_hz"], 2.5e9);
+        // The refusal record names the grid the fit saw, so the reader can check
+        // the bound: 1 GHz step, 38 measured rows from 2.5 to 39.5 GHz.
+        assert_eq!(meta["measured_step_hz"], 1e9);
+        assert_eq!(meta["measured_rows"], 38);
+        let cause = meta["cause"].as_str().unwrap();
+        assert!(cause.contains("negative_transmission_dc_gain"), "{cause}");
+        assert!(meta["rule"].is_string());
+        assert!(meta["remedy"].is_string());
+
+        // A refused run must not leave a finished-looking artifact behind.
+        for artifact in ["waveforms.csv", "channel-impulse.csv", "receipt.json"] {
+            assert!(
+                !dir.join(artifact).exists(),
+                "{artifact} was written for a refused run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_polarity_inversion_is_accepted_and_keeps_its_negative_dc_gain() {
+        // D1f: a differential pair crossed the wrong way, a reversed
+        // transformer or swapped connector pins all give S21(0) = -1. That is
+        // physics, not a decoding failure. This fixture is a lossless line with
+        // tau = 222.222 ps and a 180 deg polarity swap, measured on a 50 MHz
+        // grid from 1 GHz, so f_min / df = 20 is a whole number: every
+        // whole-turn alias shifts phi_0 by -360 * 20 = a whole number of turns,
+        // the fitted intercept cannot change residue, and the negative sign is
+        // measured rather than decoded. The run must write -1, not refuse.
+        let root = Temp::new();
+        let tau = 2.0f64 / 9.0 * 1e-9;
+        let mut lines = vec![
+            "! Synthetic lossless line with a polarity inversion.".to_owned(),
+            "! S21 = -exp(-j*2*pi*tau*f), tau = 222.2222 ps, so truth S21(0) = -1.0.".to_owned(),
+            "! 50 MHz step from 1 GHz: f_min / df = 20, a whole number of turns.".to_owned(),
+            "# GHz S RI R 50.0".to_owned(),
+        ];
+        for index in 0..781 {
+            let frequency_ghz = 1.0 + 0.05 * index as f64;
+            let phase = -2.0 * std::f64::consts::PI * tau * frequency_ghz * 1e9
+                + std::f64::consts::PI;
+            lines.push(format!(
+                "{frequency_ghz:.6e} 0.0 0.0 {:.12e} {:.12e} {:.12e} {:.12e} 0.0 0.0",
+                phase.cos(),
+                phase.sin(),
+                phase.cos(),
+                phase.sin()
+            ));
+        }
+        fs::write(root.0.join("polarity_inverted.s2p"), lines.join("\n") + "\n").unwrap();
+
+        let mut request = golden_request("polarity_inverted.s2p");
+        request["channel"]["value"]["frequencyStepHz"] = serde_json::json!(500e6);
+        let output =
+            root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "polarity_inverted");
+        assert!(
+            output.status.success(),
+            "a real polarity inversion must not be refused: {output:?}"
+        );
+
+        let dir = root.0.join("polarity_inverted");
+        let meta = meta_at(&dir);
+        let (headers, rows) = csv(dir.join("channel-impulse.csv"));
+        assert_eq!(headers, vec!["time_s", "channel_impulse_v_per_v"]);
+        let dc_sum: f64 = rows.iter().map(|row| row[1]).sum();
+        assert!(
+            (dc_sum + 1.0).abs() < 1e-9,
+            "sum(channel_impulse) = {dc_sum}, truth is -1.0 — the inversion was lost"
+        );
+        let extrapolation = &meta["diagnostics"]["touchstone_network"]["frequency_grid_coverage"]
+            ["dc_magnitude_extrapolation"];
+        let stage_s21 = &extrapolation["stages"][0]["s21"];
+        assert!(
+            stage_s21["value_re"].as_f64().unwrap() < 0.0,
+            "stage S21 DC bin must keep the measured negative sign: {stage_s21}"
+        );
+        assert!(
+            (stage_s21["value_re"].as_f64().unwrap() + 1.0).abs() < 1e-9,
+            "{stage_s21}"
+        );
+        // The sign here was measured, not decoded: nothing was folded, so the
+        // alias counter is zero and no warning is warranted.
+        assert_eq!(stage_s21["aliased_steps"].as_u64().unwrap(), 0, "{stage_s21}");
+        assert!(
+            extrapolation["phase_fit_deg"].as_f64().unwrap().abs() > 179.9,
+            "phi_0 must sit at the half turn of the inversion: {extrapolation}"
+        );
+        assert!(
+            (extrapolation["group_delay_s"].as_f64().unwrap() - tau).abs() < 1e-12,
+            "{extrapolation}"
+        );
+        let resampling =
+            meta["diagnostics"]["touchstone_network"]["stages"][0]["resampling"].clone();
+        assert!(
+            resampling["phase_alias_warning"].is_null(),
+            "an unaliased sweep must not warn: {resampling}"
+        );
+    }
+
+    #[test]
+    fn a_coarse_step_over_a_long_delay_blames_the_grid_not_the_channel() {
+        // D1g: the one-turn-per-step bound is a property of the measurement
+        // grid. A 10 ns channel needs a step below 100 MHz to be representable;
+        // on a 0.5 GHz step the fit can only see a sub-turn delay, so the run
+        // must stop — and say that the grid is too coarse, not that the
+        // channel is broken. The head is deliberately non-uniform (1.0, 1.5,
+        // 1.6, then 2.1 GHz upward) so the three-point fit window sees steps of
+        // 1800, 360 and 1800 deg: the fitted delay lands at 2.90 ns, past the
+        // 2 ns bound, which a uniformly sampled 10 ns line would hide. The
+        // delay is 9.997 ns rather than exactly 10 ns so no measured step is a
+        // whole multiple of a turn, which would make the fold arithmetic
+        // degenerate and hide the bound behind a rounding artefact.
+        let root = Temp::new();
+        let tau = 9.997e-9;
+        let mut frequencies = vec![1.0_f64, 1.5, 1.6];
+        let mut frequency = 2.1_f64;
+        while frequency <= 40.0 {
+            frequencies.push(frequency);
+            frequency += 0.5;
+        }
+        let mut lines = vec![
+            "! Synthetic cable, |S21| = 1, tau = 9.997 ns, no DC row.".to_owned(),
+            "! Head 1.0/1.5/1.6 GHz then a 0.5 GHz step: truth S21(0) = +1.".to_owned(),
+            "# GHz S RI R 50.0".to_owned(),
+        ];
+        for frequency_ghz in &frequencies {
+            let phase = -2.0 * std::f64::consts::PI * tau * frequency_ghz * 1e9;
+            lines.push(format!(
+                "{frequency_ghz:.6e} 0.0 0.0 {:.12e} {:.12e} {:.12e} {:.12e} 0.0 0.0",
+                phase.cos(),
+                phase.sin(),
+                phase.cos(),
+                phase.sin()
+            ));
+        }
+        fs::write(root.0.join("long_delay.s2p"), lines.join("\n") + "\n").unwrap();
+
+        let mut request = golden_request("long_delay.s2p");
+        request["channel"]["value"]["frequencyStepHz"] = serde_json::json!(500e6);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "long_delay");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "a delay the grid cannot resolve is invalid input, not a crash: {output:?}"
+        );
+        let dir = root.0.join("long_delay");
+        let meta = meta_at(&dir);
+        assert_eq!(meta["schema"], "sipi.channel.dc-synthesis-refusal.v1");
+        assert_eq!(meta["status"], "refused");
+        assert_eq!(meta["dc_bin_synthesized"], false);
+        assert_eq!(meta["measured_step_hz"], 500e6);
+        let cause = meta["cause"].as_str().unwrap();
+        assert!(cause.contains("group_delay_beyond_bound"), "{cause}");
+        // The message must name the grid, the one-turn allowance, the delay it
+        // cannot resolve, and the step that would resolve it.
+        assert!(cause.contains("measured step of 500000000 Hz"), "{cause}");
+        assert!(cause.contains("one turn (2 ns)"), "{cause}");
+        assert!(cause.contains("cannot resolve a 2.900225806451613 ns channel"), "{cause}");
+        assert!(
+            cause.contains("the grid is too coarse for the delay, not the channel at fault"),
+            "{cause}"
+        );
+        assert!(cause.contains("Supply a frequency step below 344800738"), "{cause}");
+        // The bound is about the grid, so the remedy must not read as "your
+        // channel is invalid".
+        let remedy = meta["remedy"].as_str().unwrap();
+        assert!(remedy.contains("denser sweep"), "{remedy}");
+        for artifact in ["waveforms.csv", "channel-impulse.csv", "receipt.json"] {
+            assert!(!dir.join(artifact).exists(), "{artifact} was written for a refused run");
+        }
+    }
+
+    #[test]
+    fn synthetic_alias_above_180_degrees_per_step_keeps_a_positive_dc_gain() {
+        // A lossless line whose phase rotates -200 deg per measured point. Its
+        // true DC gain is +1 by construction; the fold reports +160 deg, and
+        // before the causal branch the DC gain came out -1 with a negative
+        // fitted group delay.
+        let root = Temp::new();
+        let tau = 200.0f64 / 360.0 / 1e9;
+        let mut lines = vec![
+            "! Synthetic lossless line, S21 = exp(-j*2*pi*tau*f), |S21| = 1.".to_owned(),
+            "! 1 GHz step from 2.5 GHz rotates -200 deg per point, past the 180 deg".to_owned(),
+            "! the principal interval can resolve. Truth: DC gain +1, tau = 0.5555556 ns."
+                .to_owned(),
+            "# GHz S RI R 50.0".to_owned(),
+        ];
+        for index in 0..38 {
+            let frequency_ghz = 2.5 + index as f64;
+            let phase = -2.0 * std::f64::consts::PI * tau * frequency_ghz * 1e9;
+            lines.push(format!(
+                "{frequency_ghz:.6e} 0.0 0.0 {:.12e} {:.12e} {:.12e} {:.12e} 0.0 0.0",
+                phase.cos(),
+                phase.sin(),
+                phase.cos(),
+                phase.sin()
+            ));
+        }
+        fs::write(root.0.join("alias_200deg.s2p"), lines.join("\n") + "\n").unwrap();
+
+        let mut request = golden_request("alias_200deg.s2p");
+        request["channel"]["value"]["frequencyStepHz"] = serde_json::json!(500e6);
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "alias_200deg");
+        assert!(output.status.success(), "{output:?}");
+
+        let dir = root.0.join("alias_200deg");
+        let meta = meta_at(&dir);
+        let (headers, rows) = csv(dir.join("channel-impulse.csv"));
+        assert_eq!(headers, vec!["time_s", "channel_impulse_v_per_v"]);
+        let dc_sum: f64 = rows.iter().map(|row| row[1]).sum();
+        assert!(
+            dc_sum > 0.0,
+            "sum(channel_impulse) = {dc_sum} — a lossless line's DC gain cannot be negative"
+        );
+        assert!((dc_sum - 1.0).abs() < 1e-6, "sum(channel_impulse) = {dc_sum}");
+        let extrapolation = &meta["diagnostics"]["touchstone_network"]["frequency_grid_coverage"]
+            ["dc_magnitude_extrapolation"];
+        let stage_s21 = &extrapolation["stages"][0]["s21"];
+        assert!(
+            stage_s21["value_re"].as_f64().unwrap() > 0.0,
+            "stage S21 DC bin must be positive: {stage_s21}"
+        );
+        assert!(
+            extrapolation["phase_fit_deg"].as_f64().unwrap().abs() < 1e-6,
+            "{extrapolation}"
+        );
+        assert!(
+            (extrapolation["group_delay_s"].as_f64().unwrap() - tau).abs() < 1e-15,
+            "{extrapolation}"
+        );
+        assert_eq!(stage_s21["aliased_steps"].as_u64().unwrap(), 2, "{stage_s21}");
+        let resampling = &meta["diagnostics"]["touchstone_network"]["stages"][0]["resampling"];
+        assert!(
+            resampling["phase_alias_warning"].is_string(),
+            "an aliased sweep must warn: {resampling}"
+        );
+    }
+
+    #[test]
+    fn sweep_reports_unmeasured_columns_instead_of_zero_and_honors_the_policy() {
+        // D5: the sweep never enables analysis.statisticalEye, so eye_width_ps
+        // is unmeasured for NRZ and rlm only exists for PAM4. Both used to be
+        // written as 0.00 / empty while meta.json claimed an optimal 0.0.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+        let mut request = touchstone_file_request(&file);
+        request["sweep"] = serde_json::json!({
+            "ctlePeakingGainDb": [0.0, 3.0],
+            "txFfePrecursor": [-0.1],
+            "txFfePostcursor": [-0.1],
+            "rankingMetric": "eye_height_worst_v"
+        });
+        let request_file = root.0.join("sweep_request.json");
+        fs::write(&request_file, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
+        let out_dir = root.0.join("sweep_out");
+        let output = cli(&[
+            "channel",
+            "sweep",
+            request_file.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--channel-policy",
+            "touchstone-network-v1",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let csv_text = fs::read_to_string(out_dir.join("sweep-results.csv")).unwrap();
+        let header = csv_text.lines().next().unwrap();
+        let eye_width_column = header.split(',').position(|name| name == "eye_width_ps").unwrap();
+        let rlm_column = header.split(',').position(|name| name == "rlm").unwrap();
+        let data_rows = csv_text.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(data_rows.len(), 2);
+        for row in &data_rows {
+            let fields = row.split(',').collect::<Vec<_>>();
+            assert_eq!(fields[eye_width_column], "not_measured", "{row}");
+            assert_eq!(fields[rlm_column], "not_measured", "{row}");
+            assert_ne!(fields[eye_width_column], "0.00");
+        }
+        let meta = meta_at(&out_dir);
+        assert_eq!(meta["optimalEyeWidthPs"], "not_measured");
+        assert_eq!(meta["eyeWidthMeasuredCandidates"], 0);
+        assert_eq!(meta["rlmMeasuredCandidates"], 0);
+        assert_eq!(meta["rankingMetric"], "eye_height_worst_v");
+        assert!(meta["unmeasuredMetricPolicy"].is_string());
+        // Ranking still uses the measured eye height, which is positive.
+        assert!(meta["optimalEyeHeightV"].as_f64().unwrap() > 0.0);
+
+        // `--channel-policy touchstone-network-v1` is no longer ignored: a
+        // metallic-line request under that policy is rejected, not re-routed.
+        let mut metallic = input();
+        metallic["timebase"]["nbits"] = 64.into();
+        metallic["sweep"] = request["sweep"].clone();
+        let metallic_file = root.0.join("metallic_sweep.json");
+        fs::write(&metallic_file, serde_json::to_vec(&metallic).unwrap()).unwrap();
+        let output = cli(&[
+            "channel",
+            "sweep",
+            metallic_file.to_str().unwrap(),
+            "--output-dir",
+            root.0.join("metallic_sweep_out").to_str().unwrap(),
+            "--channel-policy",
+            "touchstone-network-v1",
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("--channel-policy touchstone-network-v1 requires a touchstone channel"));
+
+        // RLM is only measured for PAM4; asking to rank NRZ by it must fail
+        // loudly instead of ranking a column that is always empty.
+        let mut rlm_request = request.clone();
+        rlm_request["sweep"]["rankingMetric"] = "rlm".into();
+        let rlm_file = root.0.join("rlm_sweep.json");
+        fs::write(&rlm_file, serde_json::to_vec(&rlm_request).unwrap()).unwrap();
+        let output = cli(&[
+            "channel",
+            "sweep",
+            rlm_file.to_str().unwrap(),
+            "--output-dir",
+            root.0.join("rlm_sweep_out").to_str().unwrap(),
+            "--channel-policy",
+            "touchstone-network-v1",
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("rankingMetric 'rlm' requires PAM-4 modulation"));
+    }
+
+    #[test]
+    fn jitter_on_a_short_pattern_names_the_required_bit_count() {
+        // D6: 512 bits is one PRBS9 period; DDJ decomposition needs two.
+        let root = Temp::new();
+        let file = fixture(&root, "aedt_hfss_0_64ghz_dc.s4p");
+        let mut request = touchstone_file_request(&file);
+        // The shipped PRBS9 template is 512 bits: exactly one pattern period.
+        request["timebase"]["nbits"] = 512.into();
+        request["analysis"]["includeJitter"] = true.into();
+        let output = root.run_touchstone(&serde_json::to_vec(&request).unwrap(), "short_jitter");
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(diagnostic.contains("at least two full PRBS periods"), "{diagnostic}");
+        assert!(diagnostic.contains("1022 UI"), "{diagnostic}");
+        assert!(diagnostic.contains("512 UI"), "{diagnostic}");
+        assert!(diagnostic.contains("timebase.nbits"), "{diagnostic}");
+
+        // `channel help` advertises the requirement up front.
+        let help = cli(&["channel", "help"]);
+        assert!(help.status.success(), "{help:?}");
+        let requirements = &result(&help)["analysis_requirements"]["includeJitter"];
+        assert!(requirements.as_str().unwrap().contains("1022"), "{requirements}");
+    }
+
+    #[test]
+    fn argv_help_routes_accept_a_trailing_json_flag() {
+        // D7: callers habitually append `--json`; the argv routes already answer
+        // with the JSON envelope, so a single trailing flag must be stripped.
+        let channel = cli(&["channel", "help", "--json"]);
+        assert!(channel.status.success(), "{channel:?}");
+        assert_eq!(result(&channel)["schema"], "sipi.channel.native-help.v1");
+        let ami = cli(&["ami", "help", "--json"]);
+        assert!(ami.status.success(), "{ami:?}");
+        assert_eq!(result(&ami)["schema"], "sipi.ami.help.v1");
+        // Only a trailing flag is stripped: extra arguments still fail closed.
+        assert_eq!(cli(&["channel", "help", "extra", "--json"]).status.code(), Some(64));
+        assert_eq!(cli(&["channel", "help", "--json", "extra"]).status.code(), Some(64));
+    }
 }

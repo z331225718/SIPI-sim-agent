@@ -76,6 +76,14 @@ impl Default for EqSweepConfigV1 {
 }
 
 /// Evaluation result for an individual equalization candidate.
+///
+/// `eye_width_worst_ps` is `None` when the sweep's native run did not measure a
+/// horizontal eye opening. A sweep evaluates candidates with the plain native
+/// link (no `analysis.statisticalEye`), so an NRZ run has no `eye_width_ps`
+/// metric at all. Reporting `0.00` there would be indistinguishable from a
+/// genuinely closed eye, so the column is explicitly `not_measured` and never
+/// participates in ranking. `rlm` is `None` for NRZ for the same reason: RLM is
+/// a PAM-4 level-mismatch metric.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EqCandidateResult {
     pub candidate_id: usize,
@@ -85,7 +93,7 @@ pub struct EqCandidateResult {
     pub tx_ffe_post: f64,
     pub is_valid: bool,
     pub eye_height_worst_v: f64,
-    pub eye_width_worst_ps: f64,
+    pub eye_width_worst_ps: Option<f64>,
     pub rlm: Option<f64>,
     pub rank: usize,
 }
@@ -99,7 +107,13 @@ pub struct EqSweepReport {
     pub optimal_ctle_boost_db: f64,
     pub optimal_tx_ffe_weights: [f64; 3],
     pub optimal_eye_height_v: f64,
-    pub optimal_eye_width_ps: f64,
+    /// `None` when no candidate measured a horizontal eye opening.
+    pub optimal_eye_width_ps: Option<f64>,
+    pub ranking_metric: String,
+    /// How many candidates actually measured each optional metric. Zero means
+    /// the sweep never measured that column, so it must not be read as data.
+    pub eye_width_measured_candidates: usize,
+    pub rlm_measured_candidates: usize,
     pub candidates: Vec<EqCandidateResult>,
 }
 
@@ -115,6 +129,11 @@ pub fn derive_main_cursor(pre: f64, post: f64) -> f64 {
 }
 
 /// Rank candidates according to the requested metric in descending order.
+///
+/// A metric a candidate did not measure never orders it: `rlm` falls back to
+/// the last place among equal candidates instead of being read as `0.0`, and
+/// the ranking metric itself is rejected up front when it names a column the
+/// sweep cannot produce (see `run_eq_sweep`).
 pub fn rank_candidates(candidates: &mut [EqCandidateResult], metric: &str) {
     let is_rlm = metric.contains("rlm");
     candidates.sort_by(|a, b| {
@@ -123,9 +142,14 @@ pub fn rank_candidates(candidates: &mut [EqCandidateResult], metric: &str) {
         } else if a.is_valid && !b.is_valid {
             std::cmp::Ordering::Less
         } else if is_rlm {
-            let rlm_a = a.rlm.unwrap_or(0.0);
-            let rlm_b = b.rlm.unwrap_or(0.0);
-            rlm_b.partial_cmp(&rlm_a).unwrap_or(std::cmp::Ordering::Equal)
+            match (a.rlm, b.rlm) {
+                (Some(rlm_a), Some(rlm_b)) => {
+                    rlm_b.partial_cmp(&rlm_a).unwrap_or(std::cmp::Ordering::Equal)
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
         } else {
             b.eye_height_worst_v
                 .partial_cmp(&a.eye_height_worst_v)
@@ -139,12 +163,19 @@ pub fn rank_candidates(candidates: &mut [EqCandidateResult], metric: &str) {
 }
 
 /// Export sweep results to CSV format.
+///
+/// An unmeasured column is written as `not_measured`, never as `0.00`: a zero
+/// eye width means a closed eye, which is a different engineering conclusion.
 pub fn sweep_results_to_csv(candidates: &[EqCandidateResult]) -> String {
     let mut csv = String::from("rank,candidate_id,ctle_boost_db,tx_ffe_pre,tx_ffe_main,tx_ffe_post,eye_height_mv,eye_width_ps,rlm,valid\n");
     for c in candidates {
-        let rlm_str = c.rlm.map(|r| format!("{r:.4}")).unwrap_or_else(|| "".into());
+        let rlm_str = c.rlm.map(|r| format!("{r:.4}")).unwrap_or_else(|| "not_measured".into());
+        let eye_width_str = c
+            .eye_width_worst_ps
+            .map(|width| format!("{width:.2}"))
+            .unwrap_or_else(|| "not_measured".into());
         csv.push_str(&format!(
-            "{},{},{:.1},{:.3},{:.3},{:.3},{:.2},{:.2},{},{}\n",
+            "{},{},{:.1},{:.3},{:.3},{:.3},{:.2},{},{},{}\n",
             c.rank,
             c.candidate_id,
             c.ctle_boost_db,
@@ -152,7 +183,7 @@ pub fn sweep_results_to_csv(candidates: &[EqCandidateResult]) -> String {
             c.tx_ffe_main,
             c.tx_ffe_post,
             c.eye_height_worst_v * 1e3,
-            c.eye_width_worst_ps,
+            eye_width_str,
             rlm_str,
             if c.is_valid { "valid" } else { "invalid" }
         ));
@@ -161,10 +192,23 @@ pub fn sweep_results_to_csv(candidates: &[EqCandidateResult]) -> String {
 }
 
 /// Run the equalization parameter grid sweep over the provided base simulation input.
+///
+/// The sweep reuses the plain native link for every candidate. That link has no
+/// statistical-eye analysis, so it produces no `eye_width_ps` metric and no RLM
+/// for NRZ. Those columns are therefore reported as unmeasured rather than as
+/// `0.0`, and a ranking metric the sweep cannot measure is rejected instead of
+/// silently ranking every candidate equally.
 pub fn run_eq_sweep(
     base_input: &SimulationInputV1,
     config: &EqSweepConfigV1,
 ) -> Result<EqSweepReport, EqSweepError> {
+    let metric = config.ranking_metric.as_str();
+    if metric.contains("rlm") && !matches!(base_input.modulation, ModulationV1::Pam4) {
+        return Err(EqSweepError::InvalidConfig(
+            "rankingMetric 'rlm' requires PAM-4 modulation; the NRZ sweep does not measure RLM"
+                .into(),
+        ));
+    }
     let mut candidates = Vec::new();
     let mut candidate_id = 0;
 
@@ -185,7 +229,7 @@ pub fn run_eq_sweep(
                         tx_ffe_post: post,
                         is_valid: false,
                         eye_height_worst_v: 0.0,
-                        eye_width_worst_ps: 0.0,
+                        eye_width_worst_ps: None,
                         rlm: None,
                         rank: 0,
                     });
@@ -222,7 +266,7 @@ pub fn run_eq_sweep(
                 let (eh, ew, rlm) = if is_pam4 {
                     (
                         output.metrics.get("pam4_eye_height_worst_v").copied().unwrap_or(0.0),
-                        output.metrics.get("pam4_eye_width_worst_ps").copied().unwrap_or(0.0),
+                        output.metrics.get("pam4_eye_width_worst_ps").copied(),
                         output.metrics.get("pam4_rlm").copied(),
                     )
                 } else {
@@ -277,7 +321,10 @@ pub fn run_eq_sweep(
                                 0.0
                             }
                         });
-                    let ew = output.metrics.get("eye_width_ps").copied().unwrap_or(0.0);
+                    // No statistical eye in the sweep run means no horizontal
+                    // eye opening was measured; `None` keeps that distinct from
+                    // a measured, closed eye.
+                    let ew = output.metrics.get("eye_width_ps").copied();
                     (eh, ew, None)
                 };
 
@@ -302,6 +349,11 @@ pub fn run_eq_sweep(
 
     let total_candidates = candidates.len();
     let valid_candidates = candidates.iter().filter(|c| c.is_valid).count();
+    let eye_width_measured_candidates = candidates
+        .iter()
+        .filter(|c| c.eye_width_worst_ps.is_some())
+        .count();
+    let rlm_measured_candidates = candidates.iter().filter(|c| c.rlm.is_some()).count();
     let best = candidates.first().cloned().unwrap_or(EqCandidateResult {
         candidate_id: 0,
         ctle_boost_db: 0.0,
@@ -310,7 +362,7 @@ pub fn run_eq_sweep(
         tx_ffe_post: 0.0,
         is_valid: false,
         eye_height_worst_v: 0.0,
-        eye_width_worst_ps: 0.0,
+        eye_width_worst_ps: None,
         rlm: None,
         rank: 1,
     });
@@ -323,6 +375,9 @@ pub fn run_eq_sweep(
         optimal_tx_ffe_weights: [best.tx_ffe_pre, best.tx_ffe_main, best.tx_ffe_post],
         optimal_eye_height_v: best.eye_height_worst_v,
         optimal_eye_width_ps: best.eye_width_worst_ps,
+        ranking_metric: config.ranking_metric.clone(),
+        eye_width_measured_candidates,
+        rlm_measured_candidates,
         candidates,
     })
 }
@@ -352,7 +407,7 @@ mod tests {
                 tx_ffe_post: 0.0,
                 is_valid: true,
                 eye_height_worst_v: 0.05,
-                eye_width_worst_ps: 10.0,
+                eye_width_worst_ps: Some(10.0),
                 rlm: Some(0.85),
                 rank: 0,
             },
@@ -364,7 +419,7 @@ mod tests {
                 tx_ffe_post: -0.1,
                 is_valid: true,
                 eye_height_worst_v: 0.15,
-                eye_width_worst_ps: 18.0,
+                eye_width_worst_ps: Some(18.0),
                 rlm: Some(0.95),
                 rank: 0,
             },
@@ -376,7 +431,7 @@ mod tests {
                 tx_ffe_post: -0.2,
                 is_valid: false,
                 eye_height_worst_v: 0.0,
-                eye_width_worst_ps: 0.0,
+                eye_width_worst_ps: None,
                 rlm: None,
                 rank: 0,
             },
@@ -393,5 +448,62 @@ mod tests {
         let csv = sweep_results_to_csv(&candidates);
         assert!(csv.contains("rank,candidate_id"));
         assert!(csv.contains("1,1,6.0,-0.100,0.800,-0.100,150.00,18.00,0.9500,valid"));
+        // An unmeasured column is never written as 0.00 / empty.
+        assert!(csv.contains("3,2,12.0,-0.200,0.600,-0.200,0.00,not_measured,not_measured,invalid"));
+    }
+
+    #[test]
+    fn unmeasured_eye_width_does_not_rank_or_read_as_a_closed_eye() {
+        let mut candidates = vec![
+            EqCandidateResult {
+                candidate_id: 0,
+                ctle_boost_db: 0.0,
+                tx_ffe_pre: 0.0,
+                tx_ffe_main: 1.0,
+                tx_ffe_post: 0.0,
+                is_valid: true,
+                eye_height_worst_v: 0.10,
+                eye_width_worst_ps: None,
+                rlm: None,
+                rank: 0,
+            },
+            EqCandidateResult {
+                candidate_id: 1,
+                ctle_boost_db: 3.0,
+                tx_ffe_pre: -0.1,
+                tx_ffe_main: 0.9,
+                tx_ffe_post: 0.0,
+                is_valid: true,
+                eye_height_worst_v: 0.20,
+                eye_width_worst_ps: None,
+                rlm: None,
+                rank: 0,
+            },
+        ];
+        rank_candidates(&mut candidates, "eye_height_worst_v");
+        assert_eq!(candidates[0].candidate_id, 1);
+        let csv = sweep_results_to_csv(&candidates);
+        assert!(!csv.contains(",0.00,"), "unmeasured eye width must not be 0.00: {csv}");
+        assert_eq!(csv.matches("not_measured").count(), 4);
+    }
+
+    #[test]
+    fn rlm_ranking_requires_pam4() {
+        let mut input: SimulationInputV1 = serde_json::from_slice(include_bytes!(
+            "../../../examples/channel-native/metallic-line.json"
+        ))
+        .unwrap();
+        input.modulation = ModulationV1::Nrz;
+        let config = EqSweepConfigV1 {
+            ctle_peaking_gain_db: vec![0.0],
+            tx_ffe_precursor: vec![0.0],
+            tx_ffe_postcursor: vec![0.0],
+            ranking_metric: "rlm".into(),
+            ..EqSweepConfigV1::default()
+        };
+        assert!(matches!(
+            run_eq_sweep(&input, &config),
+            Err(EqSweepError::InvalidConfig(_))
+        ));
     }
 }

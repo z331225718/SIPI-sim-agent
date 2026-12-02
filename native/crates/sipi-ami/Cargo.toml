@@ -1,3 +1,8 @@
+# Standalone workspace root: this crate carries its own Cargo.lock and is built
+# with --locked on its own, so it must not be absorbed by the repository root
+# workspace. Do not add it to the root `members` list.
+[workspace]
+
 [package]
 name = "sipi-ami"
 version = "0.1.0"

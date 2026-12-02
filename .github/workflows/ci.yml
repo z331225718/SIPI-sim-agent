@@ -20,9 +20,21 @@ jobs:
       - name: Build default native CLI and run channel numerical smoke
         shell: powershell
         run: .\tools\build_windows.ps1
+      - name: Tracked release binary must advertise the default source routes
+        shell: powershell
+        run: |
+          python -B tools\verify_tracked_release_binary_routes.py --source-binary target\x86_64-pc-windows-msvc\release\sipi.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw 'bin/sipi.exe no longer matches the default-feature source build; rebuild the tracked artifact or correct the release-binary product-boundary claim.'
+          }
       - name: Run outside checkout without build tools on PATH
         shell: powershell
         run: |
+          # On the UTF-8 (65001) console of the en-US runner, PowerShell 5.1 writes
+          # a UTF-8 preamble ahead of anything piped into a native stdin, and
+          # neither $OutputEncoding nor [Console]::OutputEncoding prevents it. The
+          # CLI then rejects the BOM as invalid_input. Write the request BOM-less
+          # and feed it as a redirected stdin file instead of through the pipeline.
           $isolated = Join-Path $env:RUNNER_TEMP 'sipi-runtime-smoke'
           New-Item -ItemType Directory -Path $isolated -ErrorAction Stop | Out-Null
           Copy-Item -LiteralPath '.\target\x86_64-pc-windows-msvc\release\sipi.exe' -Destination $isolated
@@ -32,8 +44,16 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $doctor.status -ne 'ok') { throw 'Isolated native doctor failed' }
           $example = .\sipi.exe example channel.run --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $example.status -ne 'ok') { throw 'Isolated native example failed' }
-          $run = $example.result.request | ConvertTo-Json -Depth 40 -Compress | .\sipi.exe channel run --stdin | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.status -ne 'ok' -or
+          $requestFile = Join-Path $isolated 'request.json'
+          $responseFile = Join-Path $isolated 'response.json'
+          $stderrFile = Join-Path $isolated 'stderr.txt'
+          $requestJson = $example.result.request | ConvertTo-Json -Depth 40 -Compress
+          [IO.File]::WriteAllText($requestFile, $requestJson, (New-Object System.Text.UTF8Encoding $false))
+          $child = Start-Process -FilePath '.\sipi.exe' -ArgumentList @('channel', 'run', '--stdin') `
+              -RedirectStandardInput $requestFile -RedirectStandardOutput $responseFile `
+              -RedirectStandardError $stderrFile -NoNewWindow -Wait -PassThru
+          $run = Get-Content -LiteralPath $responseFile -Raw | ConvertFrom-Json
+          if ($child.ExitCode -ne 0 -or $run.status -ne 'ok' -or
               $run.result.kernel_sample_count -ne 2 -or $run.result.gain_v_per_v.Count -ne 2 -or
               $run.result.gain_v_per_v[0] -ne 1 -or $run.result.gain_v_per_v[1] -ne 0) {
             throw 'Isolated native channel smoke failed'

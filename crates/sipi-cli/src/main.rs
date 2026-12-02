@@ -1584,6 +1584,9 @@ struct Response {
     code: i32,
     stdout: Option<String>,
     stderr: Option<String>,
+    /// Route-specific explanation carried into the diagnostic `message`.
+    /// `None` keeps the historical `"command failed"` text.
+    detail: Option<String>,
 }
 
 struct CommandService;
@@ -1714,7 +1717,10 @@ fn main() {
     };
     println!("{}", envelope_json(command, &response));
     if let Some(stderr) = response.stderr.as_deref() {
-        eprintln!("{}", diagnostic_json(command, stderr));
+        eprintln!(
+            "{}",
+            diagnostic_json(command, stderr, response.detail.as_deref())
+        );
     }
     process::exit(response.code);
 }
@@ -4159,6 +4165,7 @@ fn unavailable(descriptor: &CommandDescriptorV1) -> Response {
             descriptor.id
         )),
         stderr: Some("capability_unavailable".to_owned()),
+        detail: None,
     }
 }
 
@@ -4306,7 +4313,7 @@ impl CommandService {
             [command, action, tail @ ..]
                 if command == "ami" && matches!(action.as_str(), "help" | "run") =>
             {
-                match ami_cli::execute(action, tail) {
+                match ami_cli::execute(action, strip_trailing_json_flag(tail)) {
                     Ok(receipt) => success(receipt),
                     Err(failure) => {
                         error(failure.exit_code(), failure.code(), failure.message())
@@ -4318,11 +4325,13 @@ impl CommandService {
                 if command == "channel"
                     && matches!(action.as_str(), "help" | "init" | "simulate" | "sweep") =>
             {
-                match channel_native_cli::execute(action, tail) {
+                match channel_native_cli::execute(action, strip_trailing_json_flag(tail)) {
                     Ok(receipt) => success(receipt),
-                    Err(failure) => {
-                        error(failure.exit_code(), failure.code(), "native channel failed")
-                    }
+                    Err(failure) => error_with_detail(
+                        failure.exit_code(),
+                        failure.code(),
+                        failure.detail(),
+                    ),
                 }
             }
             [command, ..] if command == "run" => error(
@@ -4384,6 +4393,7 @@ fn success(body: String) -> Response {
         code: 0,
         stdout: Some(body),
         stderr: None,
+        detail: None,
     }
 }
 
@@ -4392,6 +4402,34 @@ fn error(code: i32, name: &str, _message: &str) -> Response {
         code,
         stdout: None,
         stderr: Some(name.to_owned()),
+        detail: None,
+    }
+}
+
+/// An error response that carries the failing stage's own explanation into the
+/// structured diagnostic `message`. The diagnostic code, stage, rule id and
+/// every other key stay exactly as the registry defines them.
+#[cfg(feature = "pybert-direct-integration")]
+fn error_with_detail(code: i32, name: &str, detail: String) -> Response {
+    Response {
+        code,
+        stdout: None,
+        stderr: Some(name.to_owned()),
+        detail: Some(detail),
+    }
+}
+
+/// Drop one trailing `--json` from an argv-style route.
+///
+/// Every argv route already answers with the `sipi.cli.response.v1` JSON
+/// envelope, so callers habitually append `--json`; it must not turn a valid
+/// route into a usage failure. Only a single trailing flag is removed, so
+/// `channel help extra` still fails closed.
+#[cfg(feature = "pybert-direct-integration")]
+fn strip_trailing_json_flag(arguments: &[String]) -> &[String] {
+    match arguments.split_last() {
+        Some((last, head)) if last == "--json" => head,
+        _ => arguments,
     }
 }
 
@@ -4409,7 +4447,7 @@ fn envelope_json(command: &str, response: &Response) -> String {
     )
 }
 
-fn diagnostic_json(command: &str, message: &str) -> String {
+fn diagnostic_json(command: &str, message: &str, detail: Option<&str>) -> String {
     let diagnostic = DIAGNOSTIC_CODES_V1
         .iter()
         .find(|diagnostic| diagnostic.code == message)
@@ -4419,8 +4457,12 @@ fn diagnostic_json(command: &str, message: &str) -> String {
                 .find(|diagnostic| diagnostic.code == "internal_failure")
                 .expect("diagnostic registry has an internal fallback")
         });
+    let detail = detail.map_or_else(
+        || "command failed".to_owned(),
+        |detail| detail.replace('\\', "\\\\").replace('"', "\\\""),
+    );
     format!(
-        "{{\"schema\":\"sipi.cli.diagnostic.v1\",\"sequence\":1,\"severity\":\"error\",\"code\":\"{}\",\"command\":\"{command}\",\"command_id\":\"{command}\",\"request_id\":null,\"stage\":\"{}\",\"location\":null,\"pointer\":null,\"rule_id\":\"{}\",\"message\":\"command failed\"}}",
+        "{{\"schema\":\"sipi.cli.diagnostic.v1\",\"sequence\":1,\"severity\":\"error\",\"code\":\"{}\",\"command\":\"{command}\",\"command_id\":\"{command}\",\"request_id\":null,\"stage\":\"{}\",\"location\":null,\"pointer\":null,\"rule_id\":\"{}\",\"message\":\"{detail}\"}}",
         diagnostic.code, diagnostic.stage, diagnostic.rule_id
     )
 }
@@ -4840,13 +4882,14 @@ mod tests {
 
     #[test]
     fn diagnostics_are_registered_machine_fields_without_user_text() {
-        let unavailable = diagnostic_json("channel", "capability_unavailable");
+        let unavailable = diagnostic_json("channel", "capability_unavailable", None);
         assert!(unavailable.contains("\"stage\":\"protocol\""));
         assert!(unavailable.contains("\"rule_id\":\"cli.capability-admission.v1\""));
         assert!(unavailable.contains("\"pointer\":null"));
+        assert!(unavailable.contains("\"message\":\"command failed\""));
         assert!(!unavailable.contains("C:\\"));
 
-        let unknown = diagnostic_json("unknown", "not-in-the-registry");
+        let unknown = diagnostic_json("unknown", "not-in-the-registry", None);
         assert!(unknown.contains("\"code\":\"internal_failure\""));
         assert!(unknown.contains("\"stage\":\"runtime\""));
     }
