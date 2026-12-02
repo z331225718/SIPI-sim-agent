@@ -400,16 +400,21 @@ fn capabilities_are_machine_readable_and_uncertified() {
         .expect("run sipi capabilities");
 
     assert!(output.status.success());
-    // `ibis-ami` follows the command manifest: `ami.run` is admitted only under
-    // `pybert-direct-integration`, so a feature build that can actually run AMI
-    // models must not advertise the domain as `not_implemented`.
+    // `ibis-ami` and `com` follow the command manifest: `ami.run` is admitted
+    // only under `pybert-direct-integration`, and `com.run` under
+    // `com-direct-integration`.
     let ibis_ami = if cfg!(feature = "pybert-direct-integration") {
         "{\"domain\":\"ibis-ami\",\"status\":\"limited\",\"reason\":\"bounded_vendor_dll_abi_execution_only\"}"
     } else {
         "{\"domain\":\"ibis-ami\",\"status\":\"unsupported\",\"reason\":\"not_implemented\"}"
     };
+    let com = if cfg!(feature = "com-direct-integration") {
+        "{\"domain\":\"com\",\"status\":\"limited\",\"reason\":\"r480_direct_port_scoped_no_oracle_acceptance_or_release\"}"
+    } else {
+        "{\"domain\":\"com\",\"status\":\"unsupported\",\"reason\":\"not_implemented\"}"
+    };
     let expected = format!(
-        "{{\"schema\":\"sipi.cli.response.v1\",\"protocol\":1,\"command\":\"capabilities\",\"request_id\":null,\"status\":\"ok\",\"result\":{{\"schema\":\"sipi.capabilities.v1\",\"product\":{{\"name\":\"sipi\",\"version\":\"0.1.0\"}},\"platform\":{{\"target\":\"x86_64-pc-windows-msvc\",\"certification\":\"uncertified\"}},\"capabilities\":[{{\"domain\":\"tran\",\"status\":\"limited\",\"reason\":\"fixed_rc_pulse_and_bounded_one_node_rc_sources_only\"}},{{\"domain\":\"channel\",\"status\":\"limited\",\"reason\":\"matched_s21_periodic_kernel_only\"}},{ibis_ami},{{\"domain\":\"com\",\"status\":\"unsupported\",\"reason\":\"not_implemented\"}}]}},\"diagnostic_count\":0}}\n"
+        "{{\"schema\":\"sipi.cli.response.v1\",\"protocol\":1,\"command\":\"capabilities\",\"request_id\":null,\"status\":\"ok\",\"result\":{{\"schema\":\"sipi.capabilities.v1\",\"product\":{{\"name\":\"sipi\",\"version\":\"0.1.0\"}},\"platform\":{{\"target\":\"x86_64-pc-windows-msvc\",\"certification\":\"uncertified\"}},\"capabilities\":[{{\"domain\":\"tran\",\"status\":\"limited\",\"reason\":\"fixed_rc_pulse_and_bounded_one_node_rc_sources_only\"}},{{\"domain\":\"channel\",\"status\":\"limited\",\"reason\":\"matched_s21_periodic_kernel_only\"}},{ibis_ami},{com}]}},\"diagnostic_count\":0}}\n"
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("UTF-8 stdout"),

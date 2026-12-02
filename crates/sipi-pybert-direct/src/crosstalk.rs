@@ -33,6 +33,8 @@ pub struct AggressorConfigV1 {
     pub name: String,
     #[serde(default = "default_aggressor_kind")]
     pub kind: String, // "fext" or "next"
+    /// Matched-load zero-to-peak amplitude (`V_pk`, i.e., `±A` and peak-to-peak `2A`),
+    /// matching `tx.amplitude` and `modulate_bits`.
     #[serde(default)]
     pub amplitude_v: Option<f64>,
     #[serde(default)]
@@ -254,7 +256,8 @@ mod tests {
         let nrz_config = AggressorConfigV1 {
             name: "agg1".into(),
             kind: "fext".into(),
-            amplitude_v: Some(0.8),
+            // Zero-to-peak amplitude (V_pk): 0.4 V produces +/-0.4 V NRZ (0.8 Vpp)
+            amplitude_v: Some(0.4),
             delay_seconds: Some(0.0),
             freq_offset_ppm: Some(0.0),
             modulation: Some(ModulationV1::Nrz),

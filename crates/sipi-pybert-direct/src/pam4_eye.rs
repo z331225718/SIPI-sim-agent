@@ -3,6 +3,8 @@
 //! PAM4 modulation three-eye statistical analysis, level extraction,
 //! IEEE 802.3ck Level Separation Mismatch Ratio (RLM), and SER-to-BER mapping.
 
+use num_complex::Complex64;
+use rustfft::FftPlanner;
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
@@ -102,31 +104,27 @@ pub fn calculate_pam4_eye_metrics(
     let mean_ideal = ideal_wave.iter().sum::<f64>() / ideal_wave.len().max(1) as f64;
     let mean_wave = waveform.iter().sum::<f64>() / waveform.len().max(1) as f64;
 
-    // Search for lag that maximizes cross-correlation
-    let max_search_lag = (waveform.len() / 2).min(2048);
-    let mut best_lag = samples_per_ui / 2;
-    let mut max_corr = f64::NEG_INFINITY;
+    // Full-span linear cross-correlation via zero-padded FFT (O(N log N)),
+    // removing any artificial lag ceiling so long PCB channels (>5 cm) stay locked.
+    let max_search_lag = if waveform.len() > samples_per_ui.saturating_mul(4) {
+        waveform.len() - samples_per_ui.saturating_mul(4)
+    } else {
+        (waveform.len() / 2).max(1)
+    };
+    let best_lag = find_best_correlation_lag_fft(
+        waveform,
+        mean_wave,
+        &ideal_wave,
+        mean_ideal,
+        max_search_lag,
+    );
 
-    for lag in 0..max_search_lag {
-        let mut corr = 0.0_f64;
-        let n_eval = (waveform.len() - lag).min(ideal_wave.len());
-        if n_eval == 0 {
-            break;
-        }
-        for i in 0..n_eval {
-            corr += (waveform[i + lag] - mean_wave) * (ideal_wave[i] - mean_ideal);
-        }
-        if corr > max_corr {
-            max_corr = corr;
-            best_lag = lag;
-        }
-    }
-
-    // Sample waveform at best_lag of each UI
+    // Sample at the center of each aligned UI (best_lag marks the start of UI 0)
+    let sample_phase = (best_lag + samples_per_ui / 2).min(waveform.len().saturating_sub(1));
     let mut samples_by_level: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
     for (k, &sym) in tx_symbols.iter().enumerate() {
-        let sample_idx = k * samples_per_ui + best_lag;
+        let sample_idx = k * samples_per_ui + sample_phase;
         if sample_idx < waveform.len() {
             samples_by_level[sym].push(waveform[sample_idx]);
         }
@@ -193,13 +191,9 @@ pub fn calculate_pam4_eye_metrics(
     let inner_upper = (level_min(&samples_by_level[3], v3) - level_max(&samples_by_level[2], v2)).max(0.0);
     let inner_worst = inner_lower.min(inner_mid).min(inner_upper);
 
-    // Calculate eye widths by evaluating horizontal opening across phase offsets around best_lag
+    // Calculate eye widths by evaluating horizontal opening across the aligned UI
     let ui_ps = (samples_per_ui as f64 * sample_interval_s) * 1.0e12;
-    let phase_base = if best_lag >= samples_per_ui / 2 {
-        best_lag - samples_per_ui / 2
-    } else {
-        0
-    };
+    let phase_base = best_lag;
 
     let calculate_eye_width = |thresh: f64, lower_lvl: usize, upper_lvl: usize| -> f64 {
         let mut open_phases = 0_usize;
@@ -232,17 +226,23 @@ pub fn calculate_pam4_eye_metrics(
     let ew_upper = calculate_eye_width(thresholds.upper, 2, 3);
     let ew_worst = ew_lower.min(ew_mid).min(ew_upper);
 
-    // Calculate IEEE 802.3ck Level Separation Mismatch Ratio (RLM)
-    let dv1 = v1 - v0;
-    let dv2 = v2 - v1;
-    let dv3 = v3 - v2;
+    // Calculate IEEE 802.3 Level Separation Mismatch Ratio (RLM)
+    // V_mid = (V0 + V3) / 2
+    // ES1 = (V1 - V_mid) / (V0 - V_mid), ES2 = (V2 - V_mid) / (V3 - V_mid)
+    // RLM = min(3 * ES1, 3 * ES2, 2 - 3 * ES1, 2 - 3 * ES2)
     let v_total = v3 - v0;
 
     let rlm = if v_total > 1e-12 {
-        let min_dv = dv1.min(dv2).min(dv3);
-        ((3.0 * min_dv) / v_total).clamp(0.0, 1.0)
+        let v_mid = 0.5 * (v0 + v3);
+        let es1 = (v1 - v_mid) / (v0 - v_mid);
+        let es2 = (v2 - v_mid) / (v3 - v_mid);
+        (3.0 * es1)
+            .min(3.0 * es2)
+            .min(2.0 - 3.0 * es1)
+            .min(2.0 - 3.0 * es2)
+            .clamp(0.0, 1.0)
     } else {
-        1.0
+        0.0
     };
 
     // Calculate SER and BER
@@ -313,6 +313,51 @@ pub fn calculate_pam4_eye_metrics(
         ber,
         symbol_count,
     })
+}
+
+fn find_best_correlation_lag_fft(
+    waveform: &[f64],
+    mean_wave: f64,
+    ideal_wave: &[f64],
+    mean_ideal: f64,
+    max_search_lag: usize,
+) -> usize {
+    if waveform.is_empty() || ideal_wave.is_empty() || max_search_lag == 0 {
+        return 0;
+    }
+    let fft_len = (waveform.len() + ideal_wave.len()).next_power_of_two();
+    let mut planner = FftPlanner::<f64>::new();
+    let fft_fwd = planner.plan_fft_forward(fft_len);
+    let fft_inv = planner.plan_fft_inverse(fft_len);
+
+    let mut w_buf = vec![Complex64::new(0.0, 0.0); fft_len];
+    for (dst, &v) in w_buf.iter_mut().zip(waveform.iter()) {
+        dst.re = v - mean_wave;
+    }
+    let mut x_buf = vec![Complex64::new(0.0, 0.0); fft_len];
+    for (dst, &v) in x_buf.iter_mut().zip(ideal_wave.iter()) {
+        dst.re = v - mean_ideal;
+    }
+
+    fft_fwd.process(&mut w_buf);
+    fft_fwd.process(&mut x_buf);
+
+    for (w, x) in w_buf.iter_mut().zip(x_buf.iter()) {
+        *w *= x.conj();
+    }
+    fft_inv.process(&mut w_buf);
+
+    let search_limit = max_search_lag.min(waveform.len());
+    let mut best_lag = 0_usize;
+    let mut max_corr = f64::NEG_INFINITY;
+    for (lag, c) in w_buf.iter().take(search_limit).enumerate() {
+        let corr = c.re;
+        if corr > max_corr {
+            max_corr = corr;
+            best_lag = lag;
+        }
+    }
+    best_lag
 }
 
 #[cfg(test)]
@@ -421,14 +466,151 @@ mod tests {
         )
         .unwrap();
 
-        // Delta V:
-        // dv1 = -0.1 - (-0.6) = 0.5
-        // dv2 = 0.2 - (-0.1) = 0.3
-        // dv3 = 0.6 - 0.2 = 0.4
-        // min(dv) = 0.3
-        // total = 0.6 - (-0.6) = 1.2
-        // RLM = 3 * 0.3 / 1.2 = 0.9 / 1.2 = 0.75
+        // IEEE 802.3 RLM for [-0.6, -0.1, 0.2, 0.6]:
+        // V_mid = (-0.6 + 0.6) / 2 = 0.0
+        // ES1 = (-0.1 - 0.0) / (-0.6 - 0.0) = 1/6
+        // ES2 = (0.2 - 0.0) / (0.6 - 0.0) = 1/3
+        // RLM = min(3*ES1, 3*ES2, 2 - 3*ES1, 2 - 3*ES2) = min(0.5, 1.0, 1.5, 1.0) = 0.5
+        assert!((metrics.rlm - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_even_order_inner_eye_shift_rlm() {
+        let samples_per_ui = 16;
+        let dt = 1.953125e-12;
+        let n_symbols = 64;
+        let mut tx_bits = Vec::new();
+        let mut waveform = Vec::new();
+
+        for k in 0..n_symbols {
+            let sym = k % 4;
+            let (b0, b1) = match sym {
+                0 => (0, 0),
+                1 => (0, 1),
+                2 => (1, 1),
+                3 => (1, 0),
+                _ => unreachable!(),
+            };
+            tx_bits.push(b0);
+            tx_bits.push(b1);
+
+            // Inner levels shifted upward by +0.05 V (even-order nonlinearity)
+            let v = match sym {
+                0 => -0.6,
+                1 => -0.15,
+                2 => 0.25,
+                3 => 0.6,
+                _ => unreachable!(),
+            };
+            waveform.extend(std::iter::repeat_n(v, samples_per_ui));
+        }
+
+        let metrics = calculate_pam4_eye_metrics(
+            &waveform,
+            samples_per_ui,
+            dt,
+            &tx_bits,
+            Some(&tx_bits),
+        )
+        .unwrap();
+
+        // V_mid = 0.0, ES1 = 0.25, ES2 = 0.25/0.6 = 5/12 -> 3*ES1 = 0.75, 2 - 3*ES2 = 0.75
         assert!((metrics.rlm - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_zero_signal_rlm_is_zero() {
+        let samples_per_ui = 16;
+        let dt = 1.953125e-12;
+        let n_symbols = 32;
+        let mut tx_bits = Vec::new();
+        for k in 0..n_symbols {
+            let (b0, b1) = match k % 4 {
+                0 => (0, 0),
+                1 => (0, 1),
+                2 => (1, 1),
+                3 => (1, 0),
+                _ => unreachable!(),
+            };
+            tx_bits.push(b0);
+            tx_bits.push(b1);
+        }
+        let waveform = vec![0.0; n_symbols * samples_per_ui];
+        let metrics = calculate_pam4_eye_metrics(
+            &waveform,
+            samples_per_ui,
+            dt,
+            &tx_bits,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(metrics.rlm, 0.0);
+    }
+
+    #[test]
+    fn test_long_delay_channel_beyond_2048_samples_locks_accurately() {
+        // Simulate >750 ps propagation delay (5000 samples at 0.15 ps/sample),
+        // well past the old 2048-sample ceiling, with pseudo-random PAM4 symbols.
+        let samples_per_ui = 32;
+        let dt = 0.15e-12;
+        let delay_samples = 5000_usize;
+        let n_symbols = 400_usize;
+
+        let mut tx_bits = Vec::with_capacity(n_symbols * 2);
+        let mut lfsr: u32 = 0x7F;
+        let mut symbols = Vec::with_capacity(n_symbols);
+        for _ in 0..n_symbols {
+            let mut next_bit = || {
+                let b = (lfsr & 1) as i32;
+                let fb = ((lfsr >> 6) ^ (lfsr >> 5)) & 1;
+                lfsr = ((lfsr << 1) | fb) & 0x7F;
+                if lfsr == 0 {
+                    lfsr = 1;
+                }
+                b
+            };
+            let b0 = next_bit();
+            let b1 = next_bit();
+            tx_bits.push(b0);
+            tx_bits.push(b1);
+            let sym = match (b0, b1) {
+                (0, 0) => 0,
+                (0, 1) => 1,
+                (1, 1) => 2,
+                (1, 0) => 3,
+                _ => unreachable!(),
+            };
+            symbols.push(sym);
+        }
+
+        let mut waveform = vec![0.0; delay_samples];
+        for &sym in &symbols {
+            let v = match sym {
+                0 => -0.6,
+                1 => -0.2,
+                2 => 0.2,
+                3 => 0.6,
+                _ => unreachable!(),
+            };
+            waveform.extend(std::iter::repeat_n(v, samples_per_ui));
+        }
+
+        let metrics = calculate_pam4_eye_metrics(
+            &waveform,
+            samples_per_ui,
+            dt,
+            &tx_bits,
+            None,
+        )
+        .unwrap();
+
+        assert!((metrics.levels.v0 - (-0.6)).abs() < 1e-12);
+        assert!((metrics.levels.v1 - (-0.2)).abs() < 1e-12);
+        assert!((metrics.levels.v2 - 0.2).abs() < 1e-12);
+        assert!((metrics.levels.v3 - 0.6).abs() < 1e-12);
+        assert!((metrics.rlm - 1.0).abs() < 1e-12);
+        assert!((metrics.eye_height_worst_v - 0.4).abs() < 1e-12);
     }
 
     #[test]
