@@ -728,13 +728,16 @@ fn sweep(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value
     let csv_content = sipi_pybert_direct::sweep_results_to_csv(&report.candidates);
     write_new(&output.join("sweep-results.csv"), csv_content.as_bytes())?;
 
+    let policy_name = match mode {
+        ChannelPolicyMode::Compat => "pb-02-compat",
+        ChannelPolicyMode::PhysicalVoltage => PHYSICAL_CHANNEL_POLICY_V1,
+        ChannelPolicyMode::TouchstoneNetwork => TOUCHSTONE_CHANNEL_POLICY_V1,
+        ChannelPolicyMode::IdemStateSpace => IDEM_STATE_SPACE_POLICY_V1,
+    };
+
     let meta = json!({
         "schema": "sipi.channel.sweep-result.v1",
-        "channelPolicy": match mode {
-            ChannelPolicyMode::PhysicalVoltage => PHYSICAL_CHANNEL_POLICY_V1,
-            ChannelPolicyMode::TouchstoneNetwork => TOUCHSTONE_CHANNEL_POLICY_V1,
-            ChannelPolicyMode::Compat => "pb-02-compat",
-        },
+        "channelPolicy": policy_name,
         "totalCandidates": report.total_candidates,
         "validCandidates": report.valid_candidates,
         "optimalCandidateId": report.optimal_candidate_id,
@@ -755,6 +758,7 @@ fn sweep(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value
     let receipt = json!({
         "schema": RECEIPT_SCHEMA,
         "command": "channel sweep",
+        "channel_policy": policy_name,
         "status": "complete",
         "acceptance": false,
         "total_candidates": report.total_candidates,

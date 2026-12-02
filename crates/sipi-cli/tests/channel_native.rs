@@ -1957,6 +1957,43 @@ pub unsafe extern "C" fn AMI_Close(_handle: *mut c_void) -> c_long { 1 }
         assert!(worst_eh > 0.05, "expected open PAM4 eye after EQ, got {worst_eh}");
         assert!(out_dir.join("eye-metrics.csv").is_file());
         assert!(out_dir.join("receipt.json").is_file());
+
+        // Also verify `channel sweep --channel-policy idem-state-space-v1` runs
+        // directly on the same non-DC, non-uniform S4P file for PAM4 EQ ranking.
+        let mut sweep_req = req.clone();
+        sweep_req["timebase"]["nbits"] = serde_json::json!(512);
+        sweep_req["rx"]["dfeTaps"] = serde_json::json!(0);
+        sweep_req["rx"]["dfe"] = Value::Null;
+        sweep_req["sweep"] = serde_json::json!({
+            "ctlePeakingGainDb": [0.0, 3.0],
+            "txFfePrecursor": [-0.05, 0.0],
+            "txFfePostcursor": [0.0],
+            "rankingMetric": "eye_height_worst_v"
+        });
+        let sweep_req_path = root.0.join("gate2_pam4_sweep.json");
+        fs::write(&sweep_req_path, serde_json::to_vec_pretty(&sweep_req).unwrap()).unwrap();
+        let sweep_out = root.0.join("gate2_pam4_sweep_out");
+        let sweep = cli(&[
+            "channel",
+            "sweep",
+            sweep_req_path.to_str().unwrap(),
+            "--output-dir",
+            sweep_out.to_str().unwrap(),
+            "--channel-policy",
+            "idem-state-space-v1",
+        ]);
+        assert!(sweep.status.success(), "{sweep:?}");
+        let sweep_meta: Value =
+            serde_json::from_slice(&fs::read(sweep_out.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(sweep_meta["channelPolicy"], "idem-state-space-v1");
+        assert_eq!(sweep_meta["totalCandidates"], 4);
+        assert_eq!(sweep_meta["validCandidates"], 4);
+        assert!(sweep_meta["optimalEyeHeightV"].as_f64().unwrap() > 0.05);
+        assert!(sweep_out.join("sweep-results.csv").is_file());
+        let sweep_receipt: Value =
+            serde_json::from_slice(&fs::read(sweep_out.join("receipt.json")).unwrap()).unwrap();
+        assert_eq!(sweep_receipt["channel_policy"], "idem-state-space-v1");
+        assert_eq!(sweep_receipt["status"], "complete");
     }
 
     fn dd4_wave_extend(wave: &mut Vec<f64>, val: f64, count: usize) {
