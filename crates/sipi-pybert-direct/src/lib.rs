@@ -99,8 +99,9 @@ pub use pam4_eye::{
 };
 pub use physical_channel::{PHYSICAL_CHANNEL_POLICY_V1, run_channel_physical_json};
 pub use touchstone_channel::{
-    TOUCHSTONE_CHANNEL_POLICY_V1, TOUCHSTONE_RESULT_SCHEMA_V1,
-    resolve_touchstone_channel_response, run_channel_touchstone_network_json,
+    IDEM_STATE_SPACE_POLICY_V1, TOUCHSTONE_CHANNEL_POLICY_V1, TOUCHSTONE_RESULT_SCHEMA_V1,
+    resolve_idem_state_space_channel_response, resolve_touchstone_channel_response,
+    run_channel_idem_state_space_json, run_channel_touchstone_network_json,
 };
 pub use pipeline::{
     LinearDfeLinkConfig, LinearDfeLinkResult, LinearLinkError, LinearLinkResult,

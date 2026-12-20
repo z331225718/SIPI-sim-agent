@@ -10,9 +10,9 @@ use std::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sipi_pybert_direct::{
-    DirectRunError, DirectRunReport, PHYSICAL_CHANNEL_POLICY_V1, SimulationInputV1,
-    TOUCHSTONE_CHANNEL_POLICY_V1, run_channel_physical_json, run_channel_touchstone_network_json,
-    run_sim_native_json,
+    DirectRunError, DirectRunReport, IDEM_STATE_SPACE_POLICY_V1, PHYSICAL_CHANNEL_POLICY_V1,
+    SimulationInputV1, TOUCHSTONE_CHANNEL_POLICY_V1, run_channel_idem_state_space_json,
+    run_channel_physical_json, run_channel_touchstone_network_json, run_sim_native_json,
 };
 
 pub(crate) const RECEIPT_SCHEMA: &str = "sipi.channel.native-receipt.v1";
@@ -34,6 +34,7 @@ enum ChannelPolicyMode {
     Compat,
     PhysicalVoltage,
     TouchstoneNetwork,
+    IdemStateSpace,
 }
 
 
@@ -121,8 +122,10 @@ pub(crate) fn execute(action: &str, arguments: &[String]) -> Result<String, Fail
                 "sipi channel simulate REQUEST.json --output-dir NEW_DIRECTORY",
                 "sipi channel simulate REQUEST.json --output-dir NEW_DIRECTORY --channel-policy physical-voltage-v1",
                 "sipi channel simulate REQUEST.json --output-dir NEW_DIRECTORY --channel-policy touchstone-network-v1",
+                "sipi channel simulate REQUEST.json --output-dir NEW_DIRECTORY --channel-policy idem-state-space-v1",
                 "sipi channel sweep REQUEST.json --output-dir NEW_DIRECTORY",
-                "sipi channel sweep REQUEST.json --output-dir NEW_DIRECTORY --channel-policy touchstone-network-v1"
+                "sipi channel sweep REQUEST.json --output-dir NEW_DIRECTORY --channel-policy touchstone-network-v1",
+                "sipi channel sweep REQUEST.json --output-dir NEW_DIRECTORY --channel-policy idem-state-space-v1"
             ],
             "input_schema": "pybert.simulation.v1",
             "input_units": "SI; impulseResponseVoltsPerSecond is converted by the owning core",
@@ -138,7 +141,8 @@ pub(crate) fn execute(action: &str, arguments: &[String]) -> Result<String, Fail
             "channel_policies": {
                 "default": "pb-02-compat",
                 "physical-voltage-v1": "explicit metallic-line load voltage; retained time origin; finite-band kernel, not ADS Transient acceptance",
-                "touchstone-network-v1": "typed Touchstone/cascade S-parameter network workflow with port mapping, diagnostics, loaded transfer function, and single final FD-to-TD"
+                "touchstone-network-v1": "typed Touchstone/cascade S-parameter network workflow with port mapping, diagnostics, loaded transfer function, and single final FD-to-TD",
+                "idem-state-space-v1": "clean-room MIT Delay-VF passive rational macro-model with causal FOH state-space recursive convolution (eliminates brick-wall IFFT Gibbs ringing and fixed-window truncation)"
             },
             "maximum_request_bytes": MAX_REQUEST_BYTES,
             "maximum_csv_bytes_per_file": MAX_CSV_BYTES,
@@ -178,6 +182,7 @@ pub(crate) fn execute(action: &str, arguments: &[String]) -> Result<String, Fail
             let mode = match policy.as_str() {
                 PHYSICAL_CHANNEL_POLICY_V1 => ChannelPolicyMode::PhysicalVoltage,
                 TOUCHSTONE_CHANNEL_POLICY_V1 => ChannelPolicyMode::TouchstoneNetwork,
+                IDEM_STATE_SPACE_POLICY_V1 => ChannelPolicyMode::IdemStateSpace,
                 _ => return Err(Failure::Usage),
             };
             simulate(Path::new(request), Path::new(output), mode)?
@@ -198,6 +203,7 @@ pub(crate) fn execute(action: &str, arguments: &[String]) -> Result<String, Fail
             let mode = match policy.as_str() {
                 PHYSICAL_CHANNEL_POLICY_V1 => ChannelPolicyMode::PhysicalVoltage,
                 TOUCHSTONE_CHANNEL_POLICY_V1 => ChannelPolicyMode::TouchstoneNetwork,
+                IDEM_STATE_SPACE_POLICY_V1 => ChannelPolicyMode::IdemStateSpace,
                 _ => return Err(Failure::Usage),
             };
             sweep(Path::new(request), Path::new(output), mode)?
@@ -261,6 +267,9 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
         ChannelPolicyMode::TouchstoneNetwork => {
             run_channel_touchstone_network_json(&bytes, request, output)?
         }
+        ChannelPolicyMode::IdemStateSpace => {
+            run_channel_idem_state_space_json(&bytes, request, output)?
+        }
     };
     let time = array(&report, "time_s")?;
     if time.is_empty() {
@@ -291,7 +300,10 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
         &["channel_impulse_v_per_v"],
         &[impulse],
     )?;
-    if mode == ChannelPolicyMode::PhysicalVoltage {
+    if mode == ChannelPolicyMode::PhysicalVoltage
+        || (mode == ChannelPolicyMode::IdemStateSpace
+            && report.output.arrays.contains_key("physical_channel_frequency_hz"))
+    {
         let frequency = array(&report, "physical_channel_frequency_hz")?;
         let names = [
             "physical_channel_voltage_re",
@@ -313,7 +325,10 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
             &names,
             &columns,
         )?;
-    } else if mode == ChannelPolicyMode::TouchstoneNetwork {
+    } else if matches!(
+        mode,
+        ChannelPolicyMode::TouchstoneNetwork | ChannelPolicyMode::IdemStateSpace
+    ) {
         let frequency = array(&report, "touchstone_frequency_hz")?;
         let names = [
             "touchstone_s11_re",
@@ -550,7 +565,12 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
         "report.html",
         "channel-report.js",
     ];
-    if mode == ChannelPolicyMode::PhysicalVoltage || mode == ChannelPolicyMode::TouchstoneNetwork {
+    if matches!(
+        mode,
+        ChannelPolicyMode::PhysicalVoltage
+            | ChannelPolicyMode::TouchstoneNetwork
+            | ChannelPolicyMode::IdemStateSpace
+    ) {
         artifact_names.push("frequency-response.csv");
         if output.join("cascade-nodes.csv").is_file() {
             artifact_names.push("cascade-nodes.csv");
@@ -580,11 +600,13 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
         "workflow": match mode {
             ChannelPolicyMode::PhysicalVoltage => "physical-voltage-v1 with existing native link stages",
             ChannelPolicyMode::TouchstoneNetwork => "touchstone-network-v1 with existing native link stages",
+            ChannelPolicyMode::IdemStateSpace => "idem-state-space-v1 Delay-VF FOH state-space with existing native link stages",
             ChannelPolicyMode::Compat => "PB-02 sim-native",
         },
         "channel_policy": match mode {
             ChannelPolicyMode::PhysicalVoltage => PHYSICAL_CHANNEL_POLICY_V1,
             ChannelPolicyMode::TouchstoneNetwork => TOUCHSTONE_CHANNEL_POLICY_V1,
+            ChannelPolicyMode::IdemStateSpace => IDEM_STATE_SPACE_POLICY_V1,
             ChannelPolicyMode::Compat => "pb-02-compat",
         },
         "backend": "in_process_sipi_pybert_direct",
@@ -599,6 +621,7 @@ fn simulate(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Va
         "compatibility_metadata": match mode {
             ChannelPolicyMode::PhysicalVoltage => "meta.json uses sipi.channel.physical-result.v1; physical_channel diagnostics declare the voltage and finite-band time contract",
             ChannelPolicyMode::TouchstoneNetwork => "meta.json uses sipi.channel.touchstone-result.v1; touchstone_network diagnostics declare grid coverage, passivity, reciprocity, causality, and termination contracts",
+            ChannelPolicyMode::IdemStateSpace => "meta.json uses sipi.channel.touchstone-result.v1; touchstone_network.idem_delay_vf declares Delay-VF rational order, extracted delay, passivity bound, and FOH state-space causality",
             ChannelPolicyMode::Compat => "meta.json preserves the PB-02 upstream schema and engine labels; executable identifies this SIPI run",
         },
         "artifacts": artifacts,
@@ -642,11 +665,21 @@ fn sweep(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value
         .unwrap_or_default();
     let base_dir = request.parent().unwrap_or_else(|| Path::new("."));
     let mut sim_input = input.clone();
-    // The requested policy decides how the channel is resolved. A Touchstone
-    // channel always needs the network resolution; a metallic line must not be
-    // silently re-routed through the Touchstone resolver just because the
-    // caller asked for the touchstone policy.
     match mode {
+        ChannelPolicyMode::IdemStateSpace => {
+            if !matches!(
+                input.channel,
+                sipi_pybert_direct::ChannelInputV1::Touchstone(_)
+            ) {
+                return Err(Failure::InvalidInputDetail(
+                    "--channel-policy idem-state-space-v1 sweep requires a touchstone channel"
+                        .to_owned(),
+                ));
+            }
+            let resp =
+                sipi_pybert_direct::resolve_idem_state_space_channel_response(&bytes, base_dir)?;
+            sim_input.channel = sipi_pybert_direct::ChannelInputV1::ImpulseResponse(resp);
+        }
         ChannelPolicyMode::TouchstoneNetwork => {
             if !matches!(
                 input.channel,
@@ -695,13 +728,16 @@ fn sweep(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value
     let csv_content = sipi_pybert_direct::sweep_results_to_csv(&report.candidates);
     write_new(&output.join("sweep-results.csv"), csv_content.as_bytes())?;
 
+    let policy_name = match mode {
+        ChannelPolicyMode::Compat => "pb-02-compat",
+        ChannelPolicyMode::PhysicalVoltage => PHYSICAL_CHANNEL_POLICY_V1,
+        ChannelPolicyMode::TouchstoneNetwork => TOUCHSTONE_CHANNEL_POLICY_V1,
+        ChannelPolicyMode::IdemStateSpace => IDEM_STATE_SPACE_POLICY_V1,
+    };
+
     let meta = json!({
         "schema": "sipi.channel.sweep-result.v1",
-        "channelPolicy": match mode {
-            ChannelPolicyMode::PhysicalVoltage => PHYSICAL_CHANNEL_POLICY_V1,
-            ChannelPolicyMode::TouchstoneNetwork => TOUCHSTONE_CHANNEL_POLICY_V1,
-            ChannelPolicyMode::Compat => "pb-02-compat",
-        },
+        "channelPolicy": policy_name,
         "totalCandidates": report.total_candidates,
         "validCandidates": report.valid_candidates,
         "optimalCandidateId": report.optimal_candidate_id,
@@ -722,6 +758,7 @@ fn sweep(request: &Path, output: &Path, mode: ChannelPolicyMode) -> Result<Value
     let receipt = json!({
         "schema": RECEIPT_SCHEMA,
         "command": "channel sweep",
+        "channel_policy": policy_name,
         "status": "complete",
         "acceptance": false,
         "total_candidates": report.total_candidates,

@@ -720,13 +720,17 @@ impl TerminationParamsV1 {
 /// for a 2-port network with explicit source and load terminations.
 ///
 /// Vhalf_open is half of the open-circuit source voltage: V_source = 2 * Vhalf_open.
+/// Source capacitance Cs sits in shunt on the line side of Rs, dividing the
+/// Thevenin open-circuit source by `source_divisor = 1 + j*w*Rs*Cs`:
 ///
-///   Zs(w) = Rs / (1 + j*w*Rs*Cs)
+///   source_divisor = 1 + j*w*Rs*Cs
+///   Zs(w) = Rs / source_divisor
 ///   Zl(w) = Rl / (1 + j*w*Rl*Cl)
 ///   Gamma_s = (Zs - Z0) / (Zs + Z0)
 ///   Gamma_l = (Zl - Z0) / (Zl + Z0)
 ///
-///   H(f) = (1 - Gamma_s) * (1 + Gamma_l) * S21 /
+///   source_launch = (1 - Gamma_s) / source_divisor = 2*Z0 / (Rs + Z0 * source_divisor)
+///   H(f) = source_launch * (1 + Gamma_l) * S21 /
 ///          [ (1 - S11*Gamma_s)*(1 - S22*Gamma_l) - S12*S21*Gamma_s*Gamma_l ]
 pub fn calculate_loaded_voltage_transfer(
     network: &TwoPortSpectrumV1,
@@ -746,11 +750,12 @@ pub fn calculate_loaded_voltage_transfer(
         let f = freq.get();
         let omega = 2.0 * std::f64::consts::PI * f;
 
-        let zs = if cs > 0.0 && omega > 0.0 {
-            Complex::new(rs, 0.0) / Complex::new(1.0, omega * rs * cs)
+        let source_divisor = if cs > 0.0 && omega > 0.0 {
+            Complex::new(1.0, omega * rs * cs)
         } else {
-            Complex::new(rs, 0.0)
+            one
         };
+        let zs = Complex::new(rs, 0.0) / source_divisor;
 
         let zl = if cl > 0.0 && omega > 0.0 {
             Complex::new(rl, 0.0) / Complex::new(1.0, omega * rl * cl)
@@ -773,7 +778,9 @@ pub fn calculate_loaded_voltage_transfer(
             });
         }
 
-        let num = (one - gamma_s) * (one + gamma_l) * s21;
+        // Exact Thevenin launch factor without spurious (1 + j*w*Rs*Cs) numerator zero.
+        let source_launch = Complex::new(2.0 * z0, 0.0) / (Complex::new(rs, 0.0) + z0 * source_divisor);
+        let num = source_launch * (one + gamma_l) * s21;
         let h = num / denom;
         if !h.re.is_finite() || !h.im.is_finite() {
             return Err(CascadeError::NonFiniteCalculation);
@@ -2954,5 +2961,45 @@ mod tests {
         // At DC (f=0), NEXT is zero
         assert_eq!(next.samples()[0].s21.real(), 0.0);
         assert_eq!(next.samples()[0].s21.imaginary(), 0.0);
+    }
+
+    #[test]
+    fn test_loaded_transfer_source_capacitance_matches_exact_abcd() {
+        let freqs: Vec<Hertz> = [0.0, 1.0e9, 10.0e9, 50.0e9, 200.0e9, 1.0e12]
+            .into_iter()
+            .map(|f| Hertz::try_new(f).unwrap())
+            .collect();
+        let z0 = Ohms::try_new(50.0).unwrap();
+        let zc = 75.0_f64;
+        let v = 200.0e6_f64;
+        let len = 0.05_f64;
+        let line = create_analytic_mismatched_line_network(&freqs, z0, zc, v, len).unwrap();
+
+        for (rs, rl, cs, cl) in [
+            (50.0, 50.0, 0.2e-12, 0.0),
+            (35.0, 90.0, 0.2e-12, 0.0),
+            (35.0, 90.0, 0.2e-12, 0.3e-12),
+        ] {
+            let source = TerminationParamsV1::new(Ohms::try_new(rs).unwrap(), cs).unwrap();
+            let load = TerminationParamsV1::new(Ohms::try_new(rl).unwrap(), cl).unwrap();
+            let actual = calculate_loaded_voltage_transfer(&line, source, load).unwrap();
+            for (&f, &h) in freqs.iter().zip(&actual) {
+                let w = 2.0 * std::f64::consts::PI * f.get();
+                let theta = w * len / v;
+                let a = Complex::new(theta.cos(), 0.0);
+                let b = Complex::new(0.0, zc * theta.sin());
+                let c = Complex::new(0.0, theta.sin() / zc);
+                let ys = Complex::new(1.0 / rs, w * cs);
+                let yl = Complex::new(1.0 / rl, w * cl);
+                let expected = Complex::new(2.0 / rs, 0.0) / (c + a * yl + ys * (a + b * yl));
+                assert!(
+                    (h - expected).norm() < 1.0e-12,
+                    "rs={rs}, rl={rl}, cs={cs}, cl={cl}, f={}: got {h}, expected {expected}",
+                    f.get()
+                );
+            }
+            // High-frequency limit with Cs > 0 must strictly decay toward zero (no spurious zero)
+            assert!(actual.last().unwrap().norm() < 0.05);
+        }
     }
 }

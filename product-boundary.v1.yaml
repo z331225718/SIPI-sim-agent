@@ -3,7 +3,7 @@ status: provisional
 captured_at_utc: 2026-08-09 00:00:00+00:00
 inventory:
   source: git_ls_files
-  tracked_paths_sha256: 544b2c045a799f4ba9a65899d04c9b5567ffea83957e6837a5d8c59aecc2ed23
+  tracked_paths_sha256: fcad2c1b55643e92cbe929a2327bb8f94a53b447bb980a0c0207f6b9df132818
   entries:
     .gitattributes:
       rule: migration-metadata
@@ -2898,6 +2898,12 @@ inventory:
       provenance: project_authored
       distribution: non-distributed
     crates/sipi-channel/src/ddr_benchmarks_v1.rs:
+      rule: p1-rust-foundation
+      class: quarantine
+      license: LicenseRef-Provenance-Pending
+      provenance: project_authored
+      distribution: non-distributed
+    crates/sipi-channel/src/idem_delay_vf_v1.rs:
       rule: p1-rust-foundation
       class: quarantine
       license: LicenseRef-Provenance-Pending
